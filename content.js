@@ -42,9 +42,34 @@ const safeDecode = s => { try { return decodeURIComponent(s); } catch { return s
 const slugOf = u => P ? P.slugFromUrl(u) : "";
 const fullName = l => [l.firstName, l.lastName].filter(Boolean).join(" ");
 const uid = () => "p_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 7);
-const visible = el => el && el.getClientRects().length > 0;
+const visible = (el, opts) => {
+  if (!el || el.nodeType !== 1) return false;
+  const allowFade = !!(opts && opts.allowFade);
+  const doc = el.ownerDocument || document;
+  const win = doc.defaultView || window;
+  if (!el.getClientRects().length) {
+    if (!allowFade) return false;
+    try { if (win.getComputedStyle(el).display !== "contents") return false; } catch { return false; }
+  }
+  let cur = el;
+  for (let i = 0; cur && cur.nodeType === 1 && cur !== doc.documentElement && i < 14; i++) {
+    try {
+      const st = win.getComputedStyle(cur);
+      if (st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse") return false;
+      if (!allowFade && parseFloat(st.opacity) <= 0.02) return false;
+      if (allowFade && cur.getAttribute && cur.getAttribute("aria-hidden") === "true" && (i === 0 || (cur.matches && cur.matches('[role="dialog"], [aria-modal="true"], .artdeco-modal')))) return false;
+      if (cur.classList && (cur.classList.contains("visually-hidden") || cur.classList.contains("artdeco-a11y"))) return false;
+      if (!allowFade && i > 0 && cur !== doc.body && st.overflow === "hidden") {
+        const r = cur.getBoundingClientRect();
+        if (r.width <= 1 || r.height <= 1) return false;
+      }
+    } catch {}
+    cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+  }
+  return true;
+};
 const sleepRaw = ms => new Promise(r => setTimeout(r, ms));
-const sleep = async ms => { if (ms >= 200 && document.visibilityState === "hidden") { const r = await ptrMsg({ type: "od.sleep", ms }); if (r && r.ok) return; } return sleepRaw(ms); };
+const sleep = async ms => { if (ms > 0 && document.visibilityState === "hidden") { const r = await ptrMsg({ type: "od.sleep", ms }); if (r && r.ok) return; } return sleepRaw(ms); };
 const alive = () => { try { return !!(chrome.runtime && chrome.runtime.id); } catch { return false; } };
 const load = async () => { try { const r = await chrome.storage.local.get(KEY); return r[KEY] ? JSON.parse(r[KEY]) : null; } catch { return null; } };
 const save = async () => { try { await chrome.storage.local.set({ [KEY]: JSON.stringify(db) }); return true; } catch { return false; } };
@@ -148,10 +173,23 @@ const addDaysLocal = n => { const d = new Date(); d.setDate(d.getDate() + n); re
 // It opens Connect (and Add a note), fills the note and highlights Send. It NEVER clicks Send.
 const norm1 = s => String(s || "").replace(/\s+/g, " ").trim();
 const txt = el => norm1(el && (el.innerText || el.textContent));
+const cleanText = el => {
+  if (!el) return "";
+  try {
+    if (el.querySelector && el.querySelector('.visually-hidden, .artdeco-a11y')) {
+      const c = el.cloneNode(true);
+      c.querySelectorAll('.visually-hidden, .artdeco-a11y').forEach(n => n.remove());
+      return norm1(c.textContent);
+    }
+  } catch {}
+  return txt(el);
+};
 const lab = el => norm1(el && el.getAttribute && el.getAttribute("aria-label"));
 const sized = el => { const r = el.getBoundingClientRect(); return r.width >= 6 && r.height >= 6; };
-const clickables = root => [...root.querySelectorAll('button, a, [role="button"], [role="menuitem"]')].filter(el => visible(el) && sized(el));
-const isSendEl = el => /\bsend\b/i.test(txt(el)) || /^\s*send\b/i.test(lab(el));
+const innerAction = el => (el && el.matches && !el.matches('button, a, [role="button"], [role="menuitem"]') && el.querySelector && el.querySelector('button, a, [role="button"], [role="menuitem"]')) || el;
+const isDropdownWrapper = el => !!(el && el.classList && el.classList.contains("artdeco-dropdown__item") && !el.matches('button, a, [role="button"], [role="menuitem"]') && el.querySelector('button, a, [role="button"], [role="menuitem"]'));
+const clickables = (root, opts) => [...root.querySelectorAll('button, a, [role="button"], [role="menuitem"], .artdeco-dropdown__item')].filter(el => visible(el, opts) && sized(el) && !isDropdownWrapper(el));
+const isSendEl = el => /\bsend\b/i.test(cleanText(el)) || /\bsend\b/i.test(txt(el)) || /^\s*send\b/i.test(lab(el));
 // ---------- clicking: a plain click, or (when switched on) the human-like pointer ----------
 const ptrMsg = async m => { try { return await chrome.runtime.sendMessage(m); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } };
 const rectOf = el => { const r = el.getBoundingClientRect(); return { left: r.left, top: r.top, width: r.width, height: r.height }; };
@@ -163,8 +201,13 @@ const logStep = m => { stepLog.push({ t: performance.now(), m }); if (stepLog.le
 const seenMoves = [];                                          // real mouse movement as the page reports it
 document.addEventListener("mousemove", e => { if (e.isTrusted) { seenMoves.push({ x: e.clientX, y: e.clientY, t: performance.now() }); if (seenMoves.length > 500) seenMoves.splice(0, 250); } }, true);
 const aim = r => ({ left: (r.left - cal.ox) / cal.kx, top: (r.top - cal.oy) / cal.ky, width: r.width / cal.kx, height: r.height / cal.ky });
-function fullClick(el) { // a fuller set of events, for pages that ignore a bare click
-  const r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2, base = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, button: 0, view: window };
+function fullClick(el) { // a fuller set of events, for pages that ignore a bare click or background tabs
+  const r = el.getBoundingClientRect();
+  const mx = Math.min(4, r.width / 4), my = Math.min(4, r.height / 4);
+  const x = r.left + mx + Math.random() * Math.max(1, r.width - 2 * mx);
+  const y = r.top + my + Math.random() * Math.max(1, r.height - 2 * my);
+  const base = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, button: 0, view: window };
+  try { if (el.focus) el.focus({ preventScroll: true }); } catch { /* ignore */ }
   for (const t of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) { const E = t.startsWith("pointer") && window.PointerEvent ? PointerEvent : MouseEvent; el.dispatchEvent(new E(t, { ...base, pointerType: "mouse", isPrimary: true })); }
 }
 // Glide to the button, then look at where the page says the pointer ended up. If it is off (zoom, screen scaling, a page that moved), learn the difference and aim again.
@@ -250,55 +293,99 @@ async function stepClick(label, getEl, ok, o = {}) {
   }
   return { ok: false, error: "nothing happened" };
 }
-const connectCandidates = () => deepAll('button, a, [role="button"], [role="menuitem"]').filter(e => visible(e) && sized(e) && isConnectEl(e));
+const connectCandidates = () => deepAll('button, a, [role="button"], [role="menuitem"], .artdeco-dropdown__item').filter(e => visible(e) && sized(e) && !isDropdownWrapper(e) && isConnectEl(e));
 const nearEl = (e, ref) => { const a = e.getBoundingClientRect(), b = ref.getBoundingClientRect(); return Math.abs(a.left - b.left) < 520 && Math.abs(a.top - b.top) < 720; };
-const nameOk = e => { const l = lab(e); return !l || dialogIsFor(l); };   // an "Invite <name> to connect" label must carry this person's name
+const nameOk = e => {
+  const l = lab(e);
+  const m = l && l.match(/^invite\s+(.+?)\s+to connect\b/i);
+  if (m) return dialogIsFor(m[1]);
+  return !dialogSeemsWrongPerson(cleanText(e) + " " + l, lead);
+};
 const think = (a, b) => prefs.humanPointer ? sleep(a + Math.random() * (b - a)) : Promise.resolve(); // a moment to "read" the page before acting
-const isConnectEl = el => /^connect$/i.test(txt(el)) || /^invite .+ to connect$/i.test(lab(el));
-const isPendingEl = el => /^pending\b/i.test(txt(el)) || /^pending\b/i.test(lab(el));
-const isMoreEl = el => /^more( actions)?$/i.test(txt(el)) || /^more( actions)?$/i.test(lab(el));
+const isConnectEl = el => {
+  if (!el) return false;
+  const ct = cleanText(el), t = txt(el), l = lab(el);
+  if (/^(remove connection|disconnect|cancel|withdraw)/i.test(ct + " " + l)) return false;
+  if (/^connect$/i.test(ct) || /^connect$/i.test(t) || /^connect\s+invite\b.*\bto connect\b/i.test(t)) return true;
+  if (/^invite .+ to connect\b/i.test(l)) return true;
+  const href = (el.tagName === "A" && el.getAttribute && el.getAttribute("href")) || "";
+  return !!(href && /\/preload\/custom-invite\//i.test(href) && (!ct || /^connect\b/i.test(ct) || /\binvite\b/i.test(l)));
+};
+const isPendingEl = el => {
+  const ct = cleanText(el), t = txt(el), l = lab(el);
+  return /^pending\b/i.test(ct) || /^pending\b/i.test(t) || /^pending\b/i.test(l) || /^withdraw invitation\b/i.test(l);
+};
+const isMoreEl = el => {
+  const ct = cleanText(el), t = txt(el), l = lab(el);
+  return /^more(\s+actions)?$/i.test(ct) || /^more(\s+actions)?$/i.test(t) || /^more(\s+actions)?\b/i.test(l);
+};
 // LinkedIn draws some boxes (like the invite box) inside hidden layers of the page ("shadow DOM"). Look there too.
 let rootsCache = { t: 0, list: [] };
-function shadowRoots() {
-  if (Date.now() - rootsCache.t < 250) return rootsCache.list;
+function shadowRoots(fresh) {
+  if (!fresh && Date.now() - rootsCache.t < 80) return rootsCache.list;
   const list = [];
   const walk = r => r.querySelectorAll("*").forEach(el => { const sr = el.shadowRoot; if (sr && el !== panel) { list.push(sr); walk(sr); } });
   walk(document);
   rootsCache = { t: Date.now(), list };
   return list;
 }
-const deepAll = sel => { const out = [...document.querySelectorAll(sel)]; shadowRoots().forEach(r => out.push(...r.querySelectorAll(sel))); return out; };
-const menus = () => deepAll('[role="menu"], .artdeco-dropdown__content--is-open').filter(visible);
+const deepAll = (sel, fresh) => { const out = [...document.querySelectorAll(sel)]; shadowRoots(fresh).forEach(r => out.push(...r.querySelectorAll(sel))); return out; };
+const menus = () => deepAll('[role="menu"], .artdeco-dropdown__content--is-open, .artdeco-dropdown__content[aria-hidden="false"]').filter(m => visible(m, { allowFade: true }));
 const findCardEl = () => { try { return P.findCard(document, slug).card || null; } catch { return null; } };
 function pageText() { return String((document.body && document.body.innerText) || "").slice(0, 40000); }
 const checkpoint = () => /\/checkpoint\//.test(location.pathname) || /quick security check|security verification|verify (that )?you.?re (a )?human|are you a robot/i.test(pageText());
 
 const DIALOG_SEL = '[role="dialog"], [role="alertdialog"], dialog[open], [aria-modal="true"], .artdeco-modal';
+const isPreloadInvitePath = p => /\/preload\/custom-invite\//i.test(String(p || location.pathname || ""));
+function dialogSearchRoots() {
+  const roots = [document, ...shadowRoots(true)];
+  document.querySelectorAll("iframe").forEach(f => {
+    try { if (f.contentDocument && f.contentDocument.documentElement) roots.push(f.contentDocument); } catch {}
+  });
+  return roots;
+}
+function queryDialogRoots(sel) {
+  const out = [];
+  dialogSearchRoots().forEach(r => { try { out.push(...r.querySelectorAll(sel)); } catch {} });
+  return out;
+}
 function dialogEls() {
-  const els = deepAll(DIALOG_SEL).filter(visible);
+  const fadeOpts = { allowFade: true };
+  const els = queryDialogRoots(DIALOG_SEL).filter(d => visible(d, fadeOpts));
   if (els.length) return els;
   // Unfamiliar markup: find the box through its "Add a note" / "Send without a note" button instead.
-  const btn = deepAll('button, a, [role="button"]').find(b => visible(b) && /^(add a note|send without a note|send invitation|send now)$/i.test(txt(b) || lab(b)))
-    || deepAll("textarea#custom-message, textarea[name='message']").find(visible); // the note step has a note field
-  if (!btn) return [];
-  let el = btn, best = null;
-  for (let i = 0; i < 10 && el; i++) {
-    el = el.parentElement; // never climb out of the layer the button lives in
-    if (!el || el === document.body || el === document.documentElement) break;
-    const t = txt(el);
-    if (t.length > 1500) break;
-    if (/invit|connect|note/i.test(t) && clickables(el).length >= 2) best = el;
+  const btn = queryDialogRoots('button, a, [role="button"]').find(b => visible(b, fadeOpts) && /^(add (a )?note|send without( a)? note|send invitation|send invite|send now)$/i.test(cleanText(b) || txt(b) || lab(b)))
+    || queryDialogRoots("textarea#custom-message, textarea[name='message']").find(t => visible(t, fadeOpts)); // the note step has a note field
+  if (btn) {
+    let el = btn, best = null;
+    const ownerBody = (btn.ownerDocument && btn.ownerDocument.body) || document.body;
+    const ownerDocEl = (btn.ownerDocument && btn.ownerDocument.documentElement) || document.documentElement;
+    for (let i = 0; i < 10 && el; i++) {
+      el = el.parentElement; // never climb out of the layer the button lives in
+      if (!el || el === ownerBody || el === ownerDocEl) break;
+      const t = txt(el);
+      if (t.length > 1500) break;
+      if (/invit|connect|note/i.test(t) && clickables(el, fadeOpts).length >= 2) best = el;
+    }
+    if (best) return [best];
   }
-  return best ? [best] : [];
+  if (isPreloadInvitePath()) {
+    const root = document.querySelector("main") || document.body;
+    if (root && clickables(root, fadeOpts).some(b => /^(add (a )?note|send without( a)? note|send invitation|send invite|send now|send)$/i.test(cleanText(b) || txt(b) || lab(b)))) {
+      return [root];
+    }
+  }
+  return [];
 }
 function classifyDialog() {
-  const ds = dialogEls(), inv = ds.filter(d => /invit|add a note|send without|connect/i.test(txt(d)));
+  const fadeOpts = { allowFade: true };
+  const ds = dialogEls(), inv = ds.filter(d => /invit|add (a )?note|send without|connect/i.test(txt(d)));
   const el = (inv.length ? inv : ds).slice(-1)[0]; if (!el) return null;
-  const text = txt(el), bs = clickables(el);
-  const byName = rx => bs.find(b => rx.test(txt(b)) || rx.test(lab(b)));
-  const addNote = byName(/^add a note$/i), sendNoNote = byName(/^send without a note$/i);
-  const send = bs.find(b => b !== sendNoNote && (/^(send|send now|send invitation)$/i.test(txt(b)) || /^(send|send now|send invitation)$/i.test(lab(b))));
-  const textarea = [...el.querySelectorAll("textarea, [contenteditable='true']")].find(visible) || null;
+  const text = txt(el), bs = clickables(el, fadeOpts);
+  const byName = rx => bs.find(b => rx.test(cleanText(b)) || rx.test(txt(b)) || rx.test(lab(b)));
+  const addNote = byName(/^add (a )?note$/i), sendNoNote = byName(/^send without( a)? note$/i);
+  const send = bs.find(b => b !== sendNoNote && (/^(send|send now|send invitation|send invite)$/i.test(cleanText(b)) || /^(send|send now|send invitation|send invite)$/i.test(txt(b)) || /^(send|send now|send invitation|send invite)$/i.test(lab(b))));
+  const textarea = [...el.querySelectorAll("textarea, [contenteditable='true']")].find(t => visible(t, fadeOpts)) || null;
   return {
     el, text, addNote, sendNoNote, send, textarea,
     weekly: /(weekly|week).{0,40}(invitation|invite).{0,40}limit|invitation limit|reached the weekly/i.test(text),
@@ -323,6 +410,7 @@ function highlight(el) {
 }
 
 const connectTpl = l => { const tpls = (db.templates || []).filter(t => t.kind !== "email"), sg = l.segment || CLASSMAP[l.ecosystem] || "msp"; return tpls.find(t => t.id === sg + "_cr" + (l.area ? "a" : "b")) || tpls.find(t => t.id === sg + "_cra") || tpls.find(t => t.id === "connect") || null; };
+const connectFallbackPlainTpl = l => { const tpls = (db.templates || []).filter(t => t.kind !== "email"), sg = (l && (l.segment || CLASSMAP[l.ecosystem])) || "msp"; return tpls.find(t => t.id === sg + "_crb") || tpls.find(t => t.id === "connect") || null; };
 const noteText = () => { const el = shadow && shadow.querySelector('[data-a="cnote"]'); return el ? el.value.trim() : ""; };
 
 function paintConn() {
@@ -505,9 +593,27 @@ async function onSent(session) {
   if (ok) await queueGoNext("sent", "", { delay: conn.auto && conn.inQueue });
 }
 
-async function logConnect(withNote) {
+async function syncLeadStage(stage, detail) {
   if (!lead) return false;
-  const id = lead.id, note = noteText();
+  const id = lead.id;
+  const fresh = await load(); if (!fresh) return false;
+  db = fresh; lead = db.leads.find(l => l.id === id); if (!lead) return false;
+  const prev = lead.stage;
+  if (STAGES.indexOf(prev) >= STAGES.indexOf(stage) || LOCKED.includes(prev)) return true;
+  const now = new Date().toISOString();
+  lead.stage = stage;
+  lead.updatedAt = now;
+  if (stage === "Connection request sent" && !lead.nextFollowup) lead.nextFollowup = addDaysLocal(3);
+  db.activities.unshift({ id: uid(), leadId: id, type: "Stage changed", detail: detail || (prev + " → " + stage), at: now, name: fullName(lead) });
+  shownSig = leadSig(lead);
+  const ok = await save();
+  if (panel) draw();
+  return ok;
+}
+
+async function logConnect(withNote, opts = {}) {
+  if (!lead) return false;
+  const id = lead.id, note = opts.note !== undefined ? String(opts.note).trim() : noteText();
   const fresh = await load(); if (!fresh) return false;
   db = fresh; lead = db.leads.find(l => l.id === id); if (!lead) return false;
   if (db.activities.some(a => a.leadId === id && isConnReq(a) && Date.now() - new Date(a.at) < 120000)) return true; // already logged a moment ago
@@ -538,7 +644,7 @@ function syncKeep() { const want = !!(queue && queue.active); if (want === keepO
 // ---------- the connect queue (started from the CRM's Today page) ----------
 const loadQueue = async () => { try { const r = await chrome.storage.local.get(QKEY); return r[QKEY] || null; } catch { return null; } };
 const saveQueue = async q => { try { if (q) await chrome.storage.local.set({ [QKEY]: q }); else await chrome.storage.local.remove(QKEY); } catch { /* ignore */ } };
-const onQueueLead = () => !!(lead && queue && queue.active && queue.ids[queue.i] === lead.id);
+const onQueueLead = () => !!(lead && queue && queue.active && !queue.backgroundConnect && queue.ids[queue.i] === lead.id);
 async function queueStop() { queue = null; await saveQueue(null); }
 async function haltQueue(reason) { const q = await loadQueue(); if (!q || !q.active) return; q.active = false; q.halted = reason; queue = q; await saveQueue(q); refreshStrip(); }
 async function queueResume() {
@@ -987,6 +1093,331 @@ function refreshDerived(full) {
   const ct = shadow.querySelector('[data-f="country"]'); if (ct && ct.value !== form.country) { ct.value = form.country; set("country", hintFor("country")); }
 }
 
+// ---------- background Connect executor (isolated from foreground panel flow) ----------
+let bgExecLastKey = "";
+const diagLabels = els => els.slice(0, 12).map(e => cleanText(e) || lab(e) || txt(e)).filter(Boolean).filter((v, i, a) => a.indexOf(v) === i).join(" | ");
+function findBgMainProfileActions() {
+  const card = findCardEl();
+  const main = document.querySelector("main") || document.body;
+  const scope = card || main;
+  const isNoise = el => {
+    if (!el || !el.closest) return false;
+    if (el.closest("aside, .pv-browsemap-section, [data-view-name*='browsemap'], [data-view-name*='similar'], .pv-profile-pymk, [data-view-name*='pymk'], [aria-hidden='true']")) return true;
+    const sticky = el.closest(".pv-profile-sticky-header-v2, .pvs-sticky-header-profile-actions");
+    if (sticky && !sticky.classList.contains("pv-profile-sticky-header-v2--is-visible")) return true;
+    const r = el.getBoundingClientRect();
+    if (r.bottom <= 0) return true;
+    return false;
+  };
+  const list = [...scope.querySelectorAll('button, a, [role="button"]')].filter(el => visible(el) && sized(el) && !isNoise(el) && nameOk(el));
+  if (list.length) return { card: card || scope, btns: list };
+  const h1 = main && main.querySelector("h1");
+  const h1Sec = h1 && h1.closest("section");
+  const fbRoot = h1Sec || main || document;
+  const fb = [...fbRoot.querySelectorAll('button, a, [role="button"]')].filter(el => {
+    if (!visible(el) || !sized(el) || isNoise(el) || !nameOk(el)) return false;
+    if (!h1Sec && el.getBoundingClientRect().top > 950) return false;
+    return true;
+  });
+  if (fb.length) return { card: card || h1Sec || scope, btns: fb };
+  const deep = deepAll('button, a, [role="button"]').filter(el => visible(el) && sized(el) && !isNoise(el) && nameOk(el) && el.getBoundingClientRect().top <= 950);
+  return { card: card || h1Sec || scope, btns: deep };
+}
+let bgLastClickInfo = "";
+async function trustedTap(el) {
+  if (!el || !el.isConnected) return { ok: false, error: "detached" };
+  let r = rectOf(el);
+  if (r.width < 4 || r.height < 4 || r.top < 0 || r.bottom > window.innerHeight || r.left < 0 || r.right > window.innerWidth) {
+    try { el.scrollIntoView({ block: "center", inline: "nearest" }); } catch {}
+    await sleep(160);
+    r = rectOf(el);
+  }
+  try {
+    if (el.ownerDocument && el.ownerDocument !== document && el.ownerDocument.defaultView && el.ownerDocument.defaultView.frameElement) {
+      const fr = el.ownerDocument.defaultView.frameElement.getBoundingClientRect();
+      r = { left: r.left + fr.left, top: r.top + fr.top, width: r.width, height: r.height };
+    }
+  } catch {}
+  if (r.width < 4 || r.height < 4) return { ok: false, error: "zero-rect" };
+  return ptrMsg({ type: "od.bgTrustedClick", rect: r });
+}
+async function bgClickUntil(getEl, checkFn, waitMs, opts) {
+  const preferTrusted = !!(opts && opts.preferTrusted);
+  const maxTries = preferTrusted ? 1 : (opts && opts.allowTrustedFallback ? 3 : 2);
+  for (let attempt = 1; attempt <= maxTries; attempt++) {
+    const done0 = checkFn();
+    if (done0) return done0;
+    const rawEl = typeof getEl === "function" ? getEl() : getEl;
+    if (!rawEl) return checkFn() || null;
+    const el = innerAction(rawEl);
+    const useNative = !!(opts && opts.preferNative && typeof el.click === "function");
+    const useTrusted = preferTrusted || attempt === 3;
+    let seenDefPrev = null, modeTag = useTrusted ? "trusted" : (useNative ? "nat" : (attempt === 1 ? "full" : "alt")), trErr = "";
+    const trackClick = ev => { seenDefPrev = !!ev.defaultPrevented; };
+    try { el.addEventListener("click", trackClick, false); } catch {}
+    document.addEventListener("click", trackClick, false);
+    try {
+      if (useTrusted) {
+        const tr = await trustedTap(el);
+        if (!tr || !tr.ok) trErr = (tr && tr.error) || "failed";
+      } else {
+        if (el.focus) el.focus({ preventScroll: true });
+        if (attempt === 1 && !useNative) {
+          fullClick(el);
+        } else {
+          const inner = (el.querySelector && el.querySelector('[aria-hidden="true"], span, strong')) || null;
+          if (!useNative) fullClick(inner || el);
+          if ((el.tagName !== "A" || (opts && opts.allowAnchorClick)) && typeof el.click === "function") el.click();
+        }
+      }
+    } catch (err) {
+      trErr = String((err && err.message) || err);
+    } finally {
+      try { el.removeEventListener("click", trackClick, false); } catch {}
+      document.removeEventListener("click", trackClick, false);
+      bgLastClickInfo = `att=${attempt}:${modeTag}:defPrev=${seenDefPrev === null ? "none" : seenDefPrev}${trErr ? ":trErr=" + trErr : ""}`;
+    }
+    const waitSlice = useTrusted ? Math.max(2200, Math.round((waitMs || 3500) * 0.75)) : Math.round((waitMs || 3500) / (attempt === 1 ? 1.8 : 1.3));
+    const res = await waitFor(checkFn, waitSlice);
+    if (res) return res;
+  }
+  return checkFn() || null;
+}
+function bgClickDiag(btn, viaMenu) {
+  const lbl = btn ? (cleanText(btn) || lab(btn) || txt(btn) || "?") : "none";
+  const tag = btn ? btn.tagName : "-";
+  const aria = btn ? (lab(btn) || "-") : "-";
+  const hrefRaw = btn && btn.tagName === "A" ? (btn.getAttribute("href") || "") : "";
+  const href = hrefRaw ? hrefRaw.split("?")[0].slice(0, 48) : "-";
+  const rehydr = (document.body && document.body.getAttribute("data-rehydrated")) || "n/a";
+  const allDlgs = queryDialogRoots(DIALOG_SEL);
+  const dlgsVis = allDlgs.filter(d => visible(d, { allowFade: true })).length;
+  const dlgSample = allDlgs.slice(0, 3).map(d => {
+    try {
+      const r = d.getBoundingClientRect(), st = (d.ownerDocument.defaultView || window).getComputedStyle(d);
+      return `${Math.round(r.width)}x${Math.round(r.height)}:${st.display}/${st.visibility}/o${st.opacity}:${txt(d).slice(0, 22)}`;
+    } catch { return "?"; }
+  }).join(",");
+  const noteHits = queryDialogRoots('button, a, [role="button"], textarea')
+    .filter(b => /(add (a )?note|send without|invitation|custom-message)/i.test(cleanText(b) + " " + lab(b) + " " + (b.id || "")))
+    .slice(0, 5)
+    .map(b => `${cleanText(b) || lab(b) || b.id}(${visible(b, { allowFade: true }) ? "V" : "H"})`)
+    .join(",");
+  const shRoots = shadowRoots(true).length;
+  const iframes = document.querySelectorAll("iframe").length;
+  const menusOpen = menus().length;
+  return `label=${lbl}; via=${viaMenu ? "more" : "direct"}; ${bgLastClickInfo || "-"}; tag=${tag}; aria=${aria}; href=${href}; rehydr=${rehydr}; dlgs=${allDlgs.length}/${dlgsVis}[${dlgSample || "-"}]; hits=[${noteHits || "-"}]; menus=${menusOpen}; sh=${shRoots}; if=${iframes}; nav=${location.pathname.slice(0, 32)}`;
+}
+function dialogSeemsWrongPerson(dialogText, targetLead) {
+  const m = String(dialogText || "").match(/\binvite\s+([a-z][a-z'’-]{1,25})\s+to connect\b/i);
+  if (!m) return false;
+  const named = plainKey(m[1]);
+  const f = plainKey((targetLead && targetLead.firstName) || "").trim();
+  return !!(f && named !== f);
+}
+async function bgExecuteConnectStep(msg) {
+  const execKey = `${msg.queueId || "bg"}:${msg.leadId}:${msg.tickSeq || 0}`;
+  if (bgExecLastKey === execKey) return { outcome: "skip", detail: "Duplicate dispatch ignored" };
+  bgExecLastKey = execKey;
+
+  try {
+    if (!alive() || !P) return { outcome: "halt", detail: "Extension context unavailable." };
+    prefs = await loadPrefs();
+    const fresh = await load();
+    if (!fresh) return { outcome: "halt", detail: "Could not read CRM database." };
+    db = fresh;
+    lead = db.leads.find(l => l.id === msg.leadId) || null;
+    if (!lead) return { outcome: "skip", detail: "Lead not found in CRM." };
+    const startedOnPreload = isPreloadInvitePath();
+    rawSlug = (!startedOnPreload && slugOf(location.href)) || slugOf(lead.linkedin) || rawSlug;
+    slug = rawSlug;
+    path = location.pathname;
+    if (lead.stage !== "New lead") return { outcome: "skip", detail: "Already at stage: " + lead.stage };
+
+    const qLive = await loadQueue();
+    const mode = (qLive && qLive.connectMode) || msg.connectMode || "autonote";
+    const withNote = mode === "autonote";
+    let note = "";
+
+    if (withNote) {
+      const tpl = connectTpl(lead);
+      note = tpl ? fill(tpl.body, lead).trim() : "";
+      if (/\[[^\]]+\]/.test(note)) {
+        const fb = connectFallbackPlainTpl(lead);
+        const fbTxt = fb ? fill(fb.body, lead).trim() : "";
+        if (fbTxt && !/\[[^\]]+\]/.test(fbTxt) && fbTxt.length <= NOTE_MAX) note = fbTxt;
+      }
+      if (!note) return { outcome: "skip", detail: "Connection note resolved empty (switch to blank request or set template)." };
+      if (/\[[^\]]+\]/.test(note)) return { outcome: "skip", detail: "Connection note has unfilled [placeholder]." };
+      if (note.length > NOTE_MAX) return { outcome: "skip", detail: `Connection note too long (${note.length}/${NOTE_MAX}).` };
+    }
+
+    const bodyEl = document.body;
+    await waitFor(() => {
+      if (document.readyState !== "complete") return false;
+      if (checkpoint()) return true;
+      if (bodyEl && (bodyEl.hasAttribute("data-rehydrated") || document.querySelector('script[src*="aero-v1"]')) && bodyEl.getAttribute("data-rehydrated") !== "true") {
+        return false;
+      }
+      if (isPreloadInvitePath()) return !!(classifyDialog() || /invitation sent|your invitation (was|has been) sent/i.test(pageText()));
+      const { btns } = findBgMainProfileActions();
+      return btns.some(e => isConnectEl(e) || isPendingEl(e) || isMoreEl(e) || /^message$/i.test(cleanText(e) || txt(e)));
+    }, 15000);
+    await sleep(startedOnPreload ? 350 : 550);
+
+    if (checkpoint()) return { outcome: "halt", detail: "LinkedIn security check detected. Open background tab to finish it, then Resume." };
+
+    const isPendingOrSent = () => {
+      const toastHit = deepAll('[role="alert"], [role="status"], .artdeco-toast-item, [data-test-artdeco-toast-item]', true)
+        .some(el => /invitation sent|invite sent|your invitation (was|has been) sent/i.test(txt(el)));
+      if (toastHit) return true;
+      if (startedOnPreload) {
+        if (!isPreloadInvitePath()) return true;
+        if (!classifyDialog() && /invitation sent|your invitation (was|has been) sent/i.test(pageText())) return true;
+        return false;
+      }
+      return findBgMainProfileActions().btns.some(isPendingEl);
+    };
+    const dlgOrInstant = () => classifyDialog() || (isPendingOrSent() ? { instantSent: true } : null);
+
+    let connectBtn = null, viaMenu = false, dlgOrSent = null;
+    if (isPreloadInvitePath()) {
+      dlgOrSent = await waitFor(dlgOrInstant, 6000);
+    } else {
+      const actState = findBgMainProfileActions();
+      if (!actState.card) return { outcome: "skip", detail: `Profile page did not render main card (${location.pathname}).` };
+
+      if (actState.btns.some(isPendingEl)) {
+        await syncLeadStage("Connection request sent", "Already pending on LinkedIn");
+        return { outcome: "skip", detail: "Already pending on LinkedIn (synced stage)" };
+      }
+      const parsedNow = P.combine(P.collect(document, slug || slugOf(lead.linkedin)));
+      if (parsedNow.degree === "1st") {
+        await syncLeadStage("Connected", "Already 1st-degree connected on LinkedIn");
+        return { outcome: "skip", detail: "Already 1st-degree connected (synced stage)" };
+      }
+
+      connectBtn = actState.btns.find(e => isConnectEl(e) && nameOk(e));
+      if (connectBtn) {
+        dlgOrSent = await bgClickUntil(
+          () => (connectBtn && connectBtn.isConnected && visible(connectBtn)) ? connectBtn : findBgMainProfileActions().btns.find(e => isConnectEl(e) && nameOk(e)),
+          dlgOrInstant,
+          6500,
+          { allowAnchorClick: true, allowTrustedFallback: true }
+        );
+      } else {
+        viaMenu = true;
+        const moreBtn = actState.btns.find(isMoreEl);
+        if (!moreBtn) return { outcome: "skip", detail: `No Connect or More button found (visible: ${diagLabels(actState.btns) || "none"}).` };
+        for (let round = 1; round <= 3 && !dlgOrSent; round++) {
+          const snap = new Set(connectCandidates()), before = new Set(menus());
+          const findMenuConnect = () => {
+            const m = menus().find(x => !before.has(x)) || menus().slice(-1)[0];
+            if (m) return clickables(m, { allowFade: true }).find(e => isConnectEl(e) && nameOk(e)) || null;
+            return connectCandidates().find(e => !snap.has(e) && nearEl(e, moreBtn) && nameOk(e)) || null;
+          };
+          const menuHit = await bgClickUntil(
+            () => findBgMainProfileActions().btns.find(isMoreEl) || moreBtn,
+            findMenuConnect,
+            4200,
+            { allowTrustedFallback: round >= 2 }
+          );
+          if (!menuHit) {
+            if (round < 3) continue;
+            const openMenuTxt = menus().map(m => diagLabels(clickables(m, { allowFade: true }))).filter(Boolean).join(" ; ");
+            return { outcome: "skip", detail: `No Connect option inside More menu (menu: ${openMenuTxt || "empty"}; main: ${diagLabels(actState.btns) || "none"}).` };
+          }
+          await sleep(180);
+          connectBtn = innerAction(menuHit);
+          const clickOpts = round === 1
+            ? { allowAnchorClick: true }
+            : (round === 2 ? { preferNative: true, allowAnchorClick: true } : { preferTrusted: true });
+          dlgOrSent = await bgClickUntil(
+            () => (connectBtn && connectBtn.isConnected && visible(connectBtn, { allowFade: true })) ? connectBtn : findMenuConnect(),
+            dlgOrInstant,
+            4500,
+            clickOpts
+          );
+        }
+      }
+    }
+    if (!dlgOrSent) return { outcome: "skip", detail: `Clicking Connect opened neither modal nor Pending state (${bgClickDiag(connectBtn, viaMenu)}).` };
+
+    if (dlgOrSent.instantSent) {
+      if (mode === "dry") return { outcome: "dry_ok", detail: "Direct Connect available (no modal)." };
+      const ok = await logConnect(false, { note: "" });
+      if (!ok) return { outcome: "halt", detail: "Invite sent directly on LinkedIn, but failed writing to storage." };
+      if (panel) draw();
+      return { outcome: "sent", detail: "Sent blank invite directly (no note dialog)" };
+    }
+
+    const dlg = dlgOrSent;
+    if (dlg.weekly) return { outcome: "halt", detail: "LinkedIn weekly invitation limit reached." };
+    if (dlg.emailReq) return { outcome: "skip", detail: "LinkedIn requested email verification to connect." };
+    if (dialogSeemsWrongPerson(dlg.text, lead)) {
+      return { outcome: "skip", detail: "Modal appeared to target a different person — skipped safely." };
+    }
+
+    let activeDlg = dlg;
+    if (withNote) {
+      if (dlg.noteLimit) return { outcome: "skip", detail: "Personalized note limit reached or disabled on LinkedIn." };
+      if (!dlg.textarea) {
+        if (!dlg.addNote) return { outcome: "skip", detail: "Add a note button not shown in connect modal (try Blank request)." };
+        activeDlg = await bgClickUntil(
+          () => (classifyDialog() || {}).addNote,
+          () => { const c = classifyDialog(); return (c && c.textarea) ? c : null; },
+          4500,
+          { allowTrustedFallback: true }
+        );
+        if (!activeDlg || !activeDlg.textarea) return { outcome: "skip", detail: "Could not open connection note textarea." };
+      }
+      insert(activeDlg.textarea, note);
+      const got = norm1(activeDlg.textarea.value !== undefined ? activeDlg.textarea.value : activeDlg.textarea.innerText);
+      if (got !== norm1(note)) return { outcome: "halt", detail: "Failed inserting connection note into dialog textarea." };
+    }
+
+    if (mode === "dry") {
+      try { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); } catch (_) {}
+      return { outcome: "dry_ok", detail: withNote ? `Verified Connect + Note (${note.length}/${NOTE_MAX} chars)` : "Verified Blank Connect (no note)" };
+    }
+
+    const sendTarget = withNote ? activeDlg.send : (activeDlg.sendNoNote || activeDlg.send);
+    if (!sendTarget || sendTarget.disabled || sendTarget.getAttribute("aria-disabled") === "true") {
+      return { outcome: "halt", detail: "Send invitation button missing or disabled." };
+    }
+
+    await sleep(900 + Math.random() * 800);
+    const confirmed = await bgClickUntil(
+      () => {
+        const dNow = classifyDialog();
+        if (!dNow) return null;
+        return withNote ? dNow.send : (dNow.sendNoNote || dNow.send);
+      },
+      () => {
+        if (checkpoint()) return "checkpoint";
+        const curD = classifyDialog();
+        if (curD && curD.weekly) return "weekly";
+        if (isPendingOrSent() && !curD) return "sent";
+        if (isPendingOrSent()) return "sent";
+        return null;
+      },
+      9500,
+      { allowTrustedFallback: true }
+    );
+
+    if (confirmed === "checkpoint") return { outcome: "halt", detail: "Security check appeared after clicking Send." };
+    if (confirmed === "weekly") return { outcome: "halt", detail: "LinkedIn weekly invitation limit reached." };
+    if (confirmed !== "sent") return { outcome: "halt", detail: "Clicked Send Invite in background, but could not confirm Invitation Sent." };
+
+    const ok = await logConnect(withNote, { note });
+    if (!ok) return { outcome: "halt", detail: "Invitation sent on LinkedIn, but failed writing to storage." };
+    if (panel) draw();
+    return { outcome: "sent", detail: withNote ? `Sent with note (${note.length} chars)` : "Sent blank request (no note)" };
+  } catch (err) {
+    return { outcome: "halt", detail: "Background connect error: " + String((err && err.message) || err) };
+  }
+}
+
 // ---------- start-up ----------
 async function init() {
   const m = location.pathname.match(/^\/in\/([^/?#]+)/i);
@@ -1012,10 +1443,17 @@ timer = setInterval(() => {
   if (location.pathname !== path) { path = location.pathname; init(); }
 }, 1000);
 try {
-  chrome.runtime.onMessage.addListener(m => {
-    if (!m || m.type !== "od.detached") return;
-    conn.session++; // cancels anything in flight
-    queueStop().then(() => { conn.phase = "stopped"; conn.msg = "You closed Chrome's debugging bar, so I stopped. Nothing more will be clicked."; conn.kind = "warn"; paintConn(); refreshStrip(); toast("Stopped: the debugging bar was closed.", 8000); });
+  chrome.runtime.onMessage.addListener((m, _sender, reply) => {
+    if (!m) return;
+    if (m.type === "od.detached") {
+      conn.session++; // cancels anything in flight
+      queueStop().then(() => { conn.phase = "stopped"; conn.msg = "You closed Chrome's debugging bar, so I stopped. Nothing more will be clicked."; conn.kind = "warn"; paintConn(); refreshStrip(); toast("Stopped: the debugging bar was closed.", 8000); });
+      return;
+    }
+    if (m.type === "od.bgExecConnect") {
+      bgExecuteConnectStep(m).then(reply, e => reply({ outcome: "halt", detail: String(e) }));
+      return true;
+    }
   });
 } catch { /* the extension was reloaded */ }
 try {

@@ -1,4 +1,4 @@
-# Outreach Desk (`v2.1.0`)
+# Outreach Desk (`v2.2.0`)
 
 Outreach Desk is a **local-first LinkedIn outreach CRM and assisted-connect Chrome extension** (Manifest V3). It pairs a full-page browser CRM workspace with a floating Shadow DOM panel on LinkedIn profile pages (`https://www.linkedin.com/in/*`), helping you organize campaigns, draft personalized messages, track follow-ups, and work through connection queues without relying on any external backend or cloud database.
 
@@ -35,15 +35,11 @@ Injected into `https://www.linkedin.com/in/*` inside an isolated Shadow DOM (`#o
 - **Company & Classification Matching:** Matches profiles against existing CRM company records (normalizing legal suffixes like `Ltd`, `Inc`, `Pty Ltd`, `GmbH`, etc.) or infers one of 7 technology classifications from keywords.
 - **Assisted Connect & Message Drafting:** Guides connection requests (including checking the `More` menu when `Connect` isn't a primary button), detects LinkedIn weekly invite limits, email-verification gates, personalised-note limits, and security checkpoints, and drafts/fills follow-up messages.
 
-### 3. Connect Queue & Optional Human-Like Pointer (`background.js` / `humanpointer.js`)
-- **Connect Queue:** Launched from the **Today** page (optionally in its own dedicated window). Supports 5 queue modes:
-  1. `Ask me each time`
-  2. `Prepare with a note`
-  3. `Prepare without a note`
-  4. `Send automatically, with a note`
-  5. `Send automatically, no note`
-- **Randomized Pacing & Tab Awareness:** Picks varied random delays between configurable min/max seconds, pauses automatically when the LinkedIn window is hidden (unless "Keep going when this tab is hidden" is checked), and prevents Chrome from auto-discarding active queue tabs (`autoDiscardable: false`).
-- **Human-Like Pointer (`ODPointer`):** When enabled, uses Chrome's `debugger` API (`Input.dispatchMouseEvent`) to move along bowed cubic Bézier paths with minimum-jerk velocity profiles, Fitts's law timing, occasional slight overshoots, micro-jitter settle, hover dwell, and self-calibrating zoom/DPI correction. *(Chrome displays a yellow debugging banner while attached; closing it immediately halts any active queue.)*
+### 3. Background Auto-Connect, Classic Queue & Human-Like Pointer (`background.js` / `content.js` / `humanpointer.js`)
+- **Background Auto-Connect (Default):** Runs from the **Today** tab inside a single inactive LinkedIn tab (`active: false`) so you can keep working in other tabs. Includes a one-click **Include connection note** toggle (**With Note** via your templates vs **Blank · No Note**), **Background · Dry run** verification mode, **Pause / Resume / Skip / Next now / Focus tab** controls, auto-expanded **Recent attempts** log with **Copy log**, and daily/weekly safety caps (`20/day`, `85/week`) + randomized delays & cooldown breaks.
+- **Hybrid Click Escalation:** Tries silent DOM clicks first, retries native link activation (including re-opening `More` menus and handling `/preload/custom-invite/` flows), and falls back automatically to trusted `chrome.debugger` (`Emulation.setFocusEmulationEnabled` + `Input.dispatchMouseEvent`) when LinkedIn ignores synthetic clicks.
+- **Classic Foreground Window Queue:** Switch the queue mode selector to **Foreground window (classic)** anytime to run the classic visible-window assisted panel queue (`Ask me each time`, `Prepare with a note`, `Prepare without a note`, `Send automatically, with a note`, `Send automatically, no note`).
+- **Human-Like Pointer (`ODPointer`):** Uses Chrome's `debugger` API (`Input.dispatchMouseEvent`) to move along bowed cubic Bézier paths with minimum-jerk velocity profiles, Fitts's law timing, occasional slight overshoots, micro-jitter settle, hover dwell, and self-calibrating zoom/DPI correction when human pointer mode is active. *(Chrome displays a debugging banner while attached.)*
 
 ### 4. Import, Export & Gmail Integration
 - **Zero-Dependency Importers:** Supports Outreach Desk `.json` backups (replace or merge with automatic pre-upload backup download), `.csv` files, and native `.xlsx` spreadsheets (parsed directly in-browser via `DecompressionStream("deflate-raw")`).
@@ -58,7 +54,7 @@ Injected into `https://www.linkedin.com/in/*` inside an isolated Shadow DOM (`#o
 1. Clone or download this repository to your local machine.
 2. Open `chrome://extensions` in **Google Chrome** (or Microsoft Edge / Brave).
 3. Enable **Developer mode** (toggle in the top-right corner).
-4. Click **Load unpacked** and select the `outreach-desk-extension-v2.1.0` folder.
+4. Click **Load unpacked** and select the `outreach-desk-extension` folder.
 5. On install, Outreach Desk opens `app.html` automatically. You can reopen it anytime by clicking the **Outreach Desk** icon in your browser toolbar.
 
 ---
@@ -67,13 +63,13 @@ Injected into `https://www.linkedin.com/in/*` inside an isolated Shadow DOM (`#o
 
 | File | Role |
 | :--- | :--- |
-| [manifest.json](manifest.json) | Manifest V3 configuration (`v2.1.0`), `storage` & `debugger` permissions, service worker registration, and `linkedin.com` content script injection. |
-| [background.js](background.js) | Service worker that opens `app.html`, manages `chrome.debugger` sessions for CDP mouse events, handles background sleep timers (`od.sleep`), and keeps queue tabs from being discarded (`od.keep`). |
+| [manifest.json](manifest.json) | Manifest V3 configuration (`v2.2.0`), `storage`, `tabs`, `alarms`, `notifications`, & `debugger` permissions, service worker registration, and `linkedin.com` content script injection. |
+| [background.js](background.js) | Service worker that opens `app.html`, runs the Background Connect queue coordinator (`chrome.alarms`, `tabs.onUpdated`, safety caps), manages `chrome.debugger` sessions (`od.bgTrustedClick` with Focus Emulation + `ODPointer` events), handles background sleep timers (`od.sleep`), and keeps queue tabs from being discarded (`od.keep`). |
 | [humanpointer.js](humanpointer.js) | Pure-math `ODPointer` module generating minimum-jerk cubic Bézier cursor trajectories, Fitts's law durations, overshoot-and-correct paths, and randomized dwell/hold timings. |
 | [app.html](app.html) | CRM workspace markup, embedded Inter fonts, inline styles, SVG icon symbols, views, and modals/drawers. |
 | [shim.js](shim.js) | Storage synchronization bridge that intercepts `localStorage` writes to `outreachDesk.v2`, mirrors them to `chrome.storage.local`, notifies open CRM tabs via `outreach-external` events, and loads `app.js`. |
-| [app.js](app.js) | Core CRM logic: state management, pipeline/Kanban views, built-in multi-segment playbooks & AI prompts, `.xlsx`/`.csv`/`.json` import & export, File System Access single-file & multi-campaign folder sync, Gmail helper, and Connect Queue launcher. |
-| [profile-parser.js](profile-parser.js) | Pure-JS + DOM `ODParse` module (`v2.1.0`) for locating the LinkedIn top profile card, parsing DOM lines or pasted text, reconciling names/companies/countries, classifying companies, detecting duplicates, and building diagnostic reports. |
+| [app.js](app.js) | Core CRM logic: state management, pipeline/Kanban views, built-in multi-segment playbooks & AI prompts, `.xlsx`/`.csv`/`.json` import & export, File System Access single-file & multi-campaign folder sync, Gmail helper, Background/Classic Connect Queue controls, With-Note/Blank toggle, and live `Recent attempts` / `Copy log`. |
+| [profile-parser.js](profile-parser.js) | Pure-JS + DOM `ODParse` module (`v2.2.0`) for locating the LinkedIn top profile card, parsing DOM lines or pasted text, reconciling names/companies/countries, classifying companies, detecting duplicates, and building diagnostic reports. |
 | [content.js](content.js) | LinkedIn profile overlay panel (`#outreach-desk-panel`), profile auto-reading, form creation, assisted Connect workflow, Connect Queue execution loop, message box insertion, and self-calibrating `ODPointer` click execution. |
 | `icon16.png`, `icon32.png`, `icon48.png`, `icon128.png` | Extension toolbar and store icons. |
 
@@ -118,7 +114,8 @@ Built-in sequences cover 9 partner/technology segments (`msp`, `si`, `var`, `app
 ## Permissions & Privacy
 
 - **`storage`**: Persists CRM data, panel preferences, campaign index, and queue state locally via `chrome.storage.local`.
-- **`debugger`**: Used **only** when **Human-like pointer** is enabled in the Connect panel to dispatch mouse movement and click events on LinkedIn. Can be toggled off at any time to use standard DOM clicks.
+- **`tabs`, `alarms`, `notifications`**: Drives the Background Connect queue inside a single inactive LinkedIn tab, keeps queue timers reliable across MV3 service worker sleeps, and notifies on completion or safety halts.
+- **`debugger`**: Used for **Human-like pointer** in foreground queues and as an automatic trusted-click fallback (`od.bgTrustedClick`) in Background Connect when LinkedIn ignores synthetic clicks. Can operate seamlessly alongside DOM clicks.
 - **Host / Content Script (`https://www.linkedin.com/*`)**: Runs only on LinkedIn pages to render the panel on `/in/*` profile URLs.
 - **External Network Calls:** Outreach Desk has no telemetry, analytics, or external API server. Opening LinkedIn profiles or Gmail compose URLs simply opens standard browser tabs.
 

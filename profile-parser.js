@@ -4,7 +4,7 @@
 (function (root) {
 "use strict";
 
-const VERSION = "2.1.0";
+const VERSION = "2.2.0";
 
 // ---------- countries (same table as the CRM, plus a wider list so more countries are recognised) ----------
 const CRM_TABLE = "Australia|AU|Australia/Sydney|Australian|AU;New Zealand|NZ|Pacific/Auckland|New Zealand|NZ;South Africa|ZA|Africa/Johannesburg|South African|ZA;Saudi Arabia|SA|Asia/Riyadh|Saudi|KSA;United Arab Emirates|AE|Asia/Dubai|Emirati|UAE,Dubai;Qatar|QA|Asia/Qatar|Qatari|;Kuwait|KW|Asia/Kuwait|Kuwaiti|;Bahrain|BH|Asia/Bahrain|Bahraini|;Oman|OM|Asia/Muscat|Omani|;Egypt|EG|Africa/Cairo|Egyptian|;Kenya|KE|Africa/Nairobi|Kenyan|;Nigeria|NG|Africa/Lagos|Nigerian|;Morocco|MA|Africa/Casablanca|Moroccan|;Turkey|TR|Europe/Istanbul|Turkish|;Israel|IL|Asia/Jerusalem|Israeli|;India|IN|Asia/Kolkata|Indian|IN;Pakistan|PK|Asia/Karachi|Pakistani|;Sri Lanka|LK|Asia/Colombo|Sri Lankan|;Singapore|SG|Asia/Singapore|Singaporean|SG;Malaysia|MY|Asia/Kuala_Lumpur|Malaysian|;Indonesia|ID|Asia/Jakarta|Indonesian|;Philippines|PH|Asia/Manila|Filipino|;Hong Kong|HK|Asia/Hong_Kong|Hong Kong|HK;Japan|JP|Asia/Tokyo|Japanese|;South Korea|KR|Asia/Seoul|Korean|Korea;China|CN|Asia/Shanghai|Chinese|;United Kingdom|GB|Europe/London|British|UK,England;Ireland|IE|Europe/Dublin|Irish|;Germany|DE|Europe/Berlin|German|;France|FR|Europe/Paris|French|;Netherlands|NL|Europe/Amsterdam|Dutch|Holland;Spain|ES|Europe/Madrid|Spanish|;Italy|IT|Europe/Rome|Italian|;Switzerland|CH|Europe/Zurich|Swiss|;United States|US|America/New_York|American|USA,US;Canada|CA|America/Toronto|Canadian|";

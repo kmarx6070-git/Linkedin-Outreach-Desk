@@ -1,10 +1,13 @@
 {
   "manifest_version": 3,
   "name": "Outreach Desk",
-  "version": "2.1.0",
-  "description": "LinkedIn outreach CRM with campaigns and an assisted connect panel. You press Send, or ask it to.",
+  "version": "2.2.0",
+  "description": "LinkedIn outreach CRM with campaigns, background auto-connect, and an assisted connect panel.",
   "permissions": [
     "storage",
+    "tabs",
+    "alarms",
+    "notifications",
     "debugger"
   ],
   "background": {

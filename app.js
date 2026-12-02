@@ -742,8 +742,8 @@ function refreshBadges(){
  const nbtn=document.getElementById("newOnly");if(nbtn)nbtn.textContent="New leads ("+nw+")";
 }
 document.getElementById("newOnly").addEventListener("click",()=>{const sf=document.getElementById("stageFilter");sf.value=sf.value==="New lead"?"":"New lead";renderProspects()});
-const ESTAGES=["Not emailed","Emailed","Follow-up 1 sent","Follow-up 2 sent","Replied","Bounced"],TERMINAL=["Replied","Qualified","Meeting booked","No reply","Not interested","Disqualified"],QKEY="outreachDesk.queue",HAS_EXT=typeof chrome!=="undefined"&&!!(chrome.storage&&chrome.storage.local);
-let tq={country:"",cls:"",list:""},personId=null,queue=null;
+const ESTAGES=["Not emailed","Emailed","Follow-up 1 sent","Follow-up 2 sent","Replied","Bounced"],TERMINAL=["Replied","Qualified","Meeting booked","No reply","Not interested","Disqualified"],QKEY="outreachDesk.queue",PKEY="outreachDesk.panel",HAS_EXT=typeof chrome!=="undefined"&&!!(chrome.storage&&chrome.storage.local);
+let tq={country:"",cls:"",list:""},personId=null,queue=null,bgWorkerOk=true,panelPrefs={dailyCap:20,weeklyCap:85};
 function nextStep(l){
  const td=today();
  if(["Not interested","Disqualified","No reply"].includes(l.stage))return{t:"Closed",c:""};
@@ -772,11 +772,30 @@ function renderToday(){
  const eDue=db.leads.filter(l=>l.email&&l.emailNext&&l.emailNext<=td&&!["Replied","Bounced"].includes(l.emailStage)),eNew=db.leads.filter(l=>l.email&&!l.emailStage&&!l.emailNext&&["Connected","Initial message sent","Follow-up 1 sent","Follow-up 2 sent","Follow-up 3 sent","Follow-up 4 sent","Replied"].includes(l.stage));
  const emails=[...eDue.map(l=>[l,"Follow-up due "+l.emailNext]),...eNew.map(l=>[l,"Connected, not emailed yet"])];
  const opt=(arr,v)=>'<option value="">All</option>'+arr.map(x=>`<option${x===v?" selected":""}>${esc(x)}</option>`).join("");
- const qs=queue&&queue.active,countries=[...new Set(db.leads.map(l=>l.region).filter(Boolean))].sort(),lists=[...new Set(db.leads.flatMap(tagsOf))].sort();
+ const qs=queue&&queue.active&&!queue.backgroundConnect,bgQ=queue&&queue.backgroundConnect?queue:null,countries=[...new Set(db.leads.map(l=>l.region).filter(Boolean))].sort(),lists=[...new Set(db.leads.flatMap(tagsOf))].sort();
+ const runMode=db.settings.bgRunMode||"auto",withNote=!!db.settings.bgWithNote,nPick=Math.min(cl.length,size);
+ const staleBanner=(HAS_EXT&&!bgWorkerOk&&runMode!=="fg")?`<div style="margin-bottom:10px;padding:10px 12px;border-radius:10px;border:1px solid #fecaca;background:#fef2f2;color:#991b1b;font-size:12.5px"><b>Extension Reload Needed:</b> Background worker is still cached on the old version. Open <code>chrome://extensions</code>, click <b>Reload (↻)</b> on <b>Outreach Desk</b>, then refresh this tab.</div>`:"";
+ const bgRem=bgQ&&bgQ.nextRunAt&&bgQ.nextRunAt>Date.now()?Math.ceil((bgQ.nextRunAt-Date.now())/1000):0;
+ const bgStatusBox=bgQ?`<div id="bgStatusBox" style="margin:12px 0 0;padding:10px 12px;border-radius:10px;border:1px solid ${bgQ.phase==="halted"?"#fecaca":"#bfdbfe"};background:${bgQ.phase==="halted"?"#fef2f2":"#eff6ff"};font-size:12.5px;width:100%">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+   <div><b>Background Connect (${bgQ.connectMode==="autononote"?"Blank · No Note":bgQ.connectMode==="dry"?"Dry Run":"With Note"}) · ${esc((bgQ.phase||"active").toUpperCase())}</b> · ${Math.min((bgQ.i||0)+(bgQ.done?0:1),bgQ.ids.length)} of ${bgQ.ids.length} · Sent <b>${bgQ.sent||0}</b> · Skipped <b>${(bgQ.skipped||[]).length}</b></div>
+   <div style="display:flex;gap:6px;flex-wrap:wrap">
+    ${bgQ.active&&!bgQ.paused?'<button class="btn small" id="qBgPause">Pause</button>':""}
+    ${(bgQ.paused||bgQ.phase==="halted")&&!bgQ.done?'<button class="btn small primary" id="qBgResume">Resume</button><button class="btn small" id="qBgSkip">Skip</button>':""}
+    ${bgRem>0&&bgQ.active&&!bgQ.paused?'<button class="btn small" id="qBgNextNow">Next now</button>':""}
+    ${bgQ.bgTabId!=null?'<button class="btn small" id="qBgFocus">Focus tab</button>':""}
+    <button class="btn small danger" id="qStop">${bgQ.done||bgQ.phase==="halted"?"Dismiss":"Stop"}</button>
+   </div>
+  </div>
+  <div style="margin-top:5px;color:#334155">${esc(bgQ.lastStatus||"")} ${bgRem>0&&bgQ.active&&!bgQ.paused?`<b data-bg-cd>(${bgRem}s)</b>`:""}</div>
+  ${(bgQ.results&&bgQ.results.length)?`<details open style="margin-top:6px"><summary style="cursor:pointer;font-weight:600">Recent attempts (${bgQ.results.length})</summary><div style="margin-top:4px;max-height:140px;overflow:auto">${bgQ.results.slice(0,12).map(r=>`<div><b>${esc(r.name||r.leadId)}</b> · ${esc(r.outcome)} — ${esc(r.detail||"")}</div>`).join("")}</div><div style="margin-top:4px;display:flex;justify-content:flex-end"><button class="btn small" type="button" id="qBgCopyLog">Copy log</button></div></details>`:""}
+ </div>`:"";
+ const goLabel=runMode==="fg"?`Start queue · ${nPick} people`:(runMode==="dry"?`Dry run (background) · ${nPick} people`:`Start background connect (${withNote?"with note":"blank"}) · ${nPick} people`);
+ const goDisabled=!HAS_EXT||!cl.length||(runMode!=="fg"&&!bgWorkerOk);
  el.innerHTML=`${db.leads.length?"":uploadBanner()}<div class="today-tiles"><div class="ttile"><span>To connect with</span><b>${cl.length}</b><small>new leads with a LinkedIn link</small></div><div class="ttile"><span>LinkedIn messages due</span><b>${msgs.length}</b><small>follow-ups due today or overdue</small></div><div class="ttile"><span>Emails to send</span><b>${emails.length}</b><small>Gmail follow-ups and first emails</small></div></div>
- <div class="panel qcard"><div class="panel-head"><div><h2>Connect queue</h2><p>${qs?`In progress: ${Math.min(queue.i+1,queue.ids.length)} of ${queue.ids.length}. Continue in the LinkedIn tab.`:"Work through new leads one by one. In the LinkedIn panel you choose whether you press Send yourself or the extension sends for you, with a random wait between people."}</p></div>${qs?'<button class="btn small danger" id="qStop">Stop queue</button>':""}</div>
- <div class="panel-body"><div class="qrow"><div class="field"><label>Country</label><select data-tq="country">${opt(countries,tq.country)}</select></div><div class="field"><label>Classification</label><select data-tq="cls">${opt(CLASSES.map(c=>c.k),tq.cls)}</select></div><div class="field"><label>List</label><select data-tq="list">${opt(lists,tq.list)}</select></div><div class="field"><label>People in this queue</label><input type="number" min="1" max="500" id="qSize" value="${size}"></div></div>
- <div class="qgo"><button class="btn primary" id="qStart"${HAS_EXT&&cl.length?"":" disabled"}>Start queue · ${Math.min(cl.length,size)} people</button><span class="qmeter">${HAS_EXT?`Sent today: <b>${sentToday()}</b> · This week: <b>${sentWeek()}</b> of about 100 (LinkedIn's weekly limit)`:"The connect queue needs the Outreach Desk Chrome extension. Open the CRM from the extension's toolbar icon."}</span>${HAS_EXT?`<label style="display:flex;gap:8px;align-items:center;font-size:12.5px;color:var(--muted);margin-top:8px;width:100%"><input type="checkbox" id="qWin"${db.settings.queueWindow!==false?" checked":""}> Open the queue in its own window (recommended). It keeps running while you work in another window. Keep it visible: not minimised, not fully covered.</label>`:""}</div></div></div>
+ <div class="panel qcard"><div class="panel-head"><div><h2>Connect queue</h2><p>${qs?`In progress: ${Math.min(queue.i+1,queue.ids.length)} of ${queue.ids.length}. Continue in the LinkedIn tab.`:(runMode==="fg"?"Work through new leads one by one. In the LinkedIn panel you choose whether you press Send yourself or the extension sends for you, with a random wait between people.":"Runs automatically in one background Chrome tab so you can keep working elsewhere. Falls back to trusted clicks when LinkedIn blocks synthetic clicks.")}</p></div>${qs?'<button class="btn small danger" id="qStop">Stop queue</button>':""}</div>
+ <div class="panel-body">${staleBanner}<div class="qrow"><div class="field"><label>Country</label><select data-tq="country">${opt(countries,tq.country)}</select></div><div class="field"><label>Classification</label><select data-tq="cls">${opt(CLASSES.map(c=>c.k),tq.cls)}</select></div><div class="field"><label>List</label><select data-tq="list">${opt(lists,tq.list)}</select></div><div class="field"><label>People in this queue</label><input type="number" min="1" max="500" id="qSize" value="${size}"></div></div>
+ <div class="qgo"><button class="btn primary" id="qStart"${goDisabled?" disabled":""}>${goLabel}</button><select id="qConnectMode" style="height:36px;border:1px solid var(--line);border-radius:10px;padding:0 10px;font:inherit;background:#fff"><option value="auto"${runMode==="auto"?" selected":""}>Background · Auto-send</option><option value="dry"${runMode==="dry"?" selected":""}>Background · Dry run (test)</option><option value="fg"${runMode==="fg"?" selected":""}>Foreground window (classic)</option></select><span class="qmeter">${HAS_EXT?`Sent today: <b>${sentToday()}</b> / ${panelPrefs.dailyCap??20} · This week: <b>${sentWeek()}</b> / ${panelPrefs.weeklyCap??85} (LinkedIn limit ~100)`:"The connect queue needs the Outreach Desk Chrome extension. Open the CRM from the extension's toolbar icon."}</span>${HAS_EXT?(runMode==="fg"?`<label style="display:flex;gap:8px;align-items:center;font-size:12.5px;color:var(--muted);margin-top:8px;width:100%"><input type="checkbox" id="qWin"${db.settings.queueWindow!==false?" checked":""}> Open the queue in its own window (recommended). It keeps running while you work in another window. Keep it visible: not minimised, not fully covered.</label>`:`<label style="display:flex;gap:8px;align-items:center;font-size:12.5px;color:var(--ink);margin-top:8px;width:100%"><input type="checkbox" id="qWithNote"${withNote?" checked":""}> <span><b>Include connection note</b> (uses your templates; uncheck to send blank connection requests)</span></label>`):""}</div>${bgStatusBox}</div></div>
  <div class="grid-two"><div class="panel"><div class="panel-head"><div><h2>LinkedIn messages due</h2><p>Follow-ups to send today</p></div></div><div class="panel-body">${msgs.slice(0,8).map(l=>trow(l,`<button class="btn small" data-message="${esc(l.id)}">Message</button>`,l.stage+" · due "+l.nextFollowup)).join("")||'<div class="empty"><b>All caught up</b>No LinkedIn follow-ups are due.</div>'}</div></div>
  <div class="panel"><div class="panel-head"><div><h2>Emails to send</h2><p>Gmail follow-ups, one click to open a draft</p></div></div><div class="panel-body">${emails.slice(0,8).map(([l,sub])=>trow(l,`<button class="btn small" data-gmail="${esc(l.id)}">Gmail draft</button><button class="btn small" data-logmail="${esc(l.id)}">Mark sent</button>`,sub)).join("")||'<div class="empty"><b>No emails waiting</b>Add an email address to a person to track Gmail follow-ups.</div>'}</div></div></div>`;
  const tb=document.querySelector('.nav button[data-page="today"]');if(tb){let b=tb.querySelector(".nav-badge");if(!b){b=document.createElement("span");b.className="nav-badge";tb.appendChild(b)}const n=msgs.length+emails.length;b.textContent=n;b.style.display=n?"":"none"}
@@ -784,16 +803,30 @@ function renderToday(){
 async function startQueue(){
  const size=Math.max(1,Math.min(500,+db.settings.queueSize||25)),ids=connectList().slice(0,size).map(l=>l.id);
  if(!ids.length)return toast("Nobody matches those filters");
- await chrome.storage.local.set({[QKEY]:{active:true,ids,i:0,size,sent:0,skipped:[],startedAt:Date.now()}});
- const url=cleanLinkedIn(db.leads.find(l=>l.id===ids[0]).linkedin);
- if(db.settings.queueWindow!==false&&chrome.windows&&chrome.windows.create){
-  const w=Math.min(1000,Math.round(screen.availWidth*0.55)),hh=Math.min(screen.availHeight,1000),left=(screen.availLeft||0)+screen.availWidth-w;
-  try{await chrome.windows.create({url,type:"normal",width:w,height:hh,left,top:screen.availTop||0,focused:true});toast("Queue started in its own window. Keep it visible while you work in this one.");return}catch(e){/* odd screen layout: let Chrome place it */}
-  try{await chrome.windows.create({url,type:"normal",focused:true});toast("Queue started in its own window. Keep it visible while you work in this one.");return}catch(e){/* fall back to a tab */}
+ const runMode=db.settings.bgRunMode||"auto",withNote=!!db.settings.bgWithNote;
+ if(runMode==="fg"){
+  if(HAS_EXT&&queue&&queue.backgroundConnect&&chrome.runtime&&chrome.runtime.sendMessage)await chrome.runtime.sendMessage({type:"od.bgQueue.stop"}).catch(()=>{});
+  await chrome.storage.local.set({[QKEY]:{active:true,ids,i:0,size,sent:0,skipped:[],startedAt:Date.now()}});
+  const url=cleanLinkedIn(db.leads.find(l=>l.id===ids[0]).linkedin);
+  if(db.settings.queueWindow!==false&&chrome.windows&&chrome.windows.create){
+   const w=Math.min(1000,Math.round(screen.availWidth*0.55)),hh=Math.min(screen.availHeight,1000),left=(screen.availLeft||0)+screen.availWidth-w;
+   try{await chrome.windows.create({url,type:"normal",width:w,height:hh,left,top:screen.availTop||0,focused:true});toast("Queue started in its own window. Keep it visible while you work in this one.");return}catch(e){/* odd screen layout: let Chrome place it */}
+   try{await chrome.windows.create({url,type:"normal",focused:true});toast("Queue started in its own window. Keep it visible while you work in this one.");return}catch(e){/* fall back to a tab */}
+  }
+  window.open(url,"_blank");toast("Queue started. Keep that tab on screen while it runs.");return;
  }
- window.open(url,"_blank");toast("Queue started. Keep that tab on screen while it runs.");
+ if(!HAS_EXT||!chrome.runtime||!chrome.runtime.sendMessage)return toast("Background queue requires Chrome extension context.");
+ if(!bgWorkerOk)return toast("Reload Outreach Desk on chrome://extensions first.");
+ if(queue&&queue.active&&!confirm("A queue is already active. Replace it with the new background queue?"))return;
+ const connectMode=runMode==="dry"?"dry":(withNote?"autonote":"autononote");
+ if(runMode==="auto"&&!confirm(`Start Background Auto-Connect for ${ids.length} people (${withNote?"with personalized template note":"blank · no note"})?\n\nOutreach Desk will open one inactive LinkedIn tab in the background, respect daily/weekly caps and random waits, and send requests automatically.`))return;
+ const qObj={id:"bg_"+Date.now().toString(36),active:true,backgroundConnect:true,connectMode,ids,size,i:0,sent:0,skipped:[],results:[],delays:[],tickSeq:0,startedAt:Date.now(),phase:"starting",lastStatus:"Starting background queue..."};
+ queue=qObj;
+ await chrome.runtime.sendMessage({type:"od.bgQueue.start",queue:qObj}).catch(()=>{});
+ renderToday();
+ toast(runMode==="dry"?"Background dry run started.":"Background Connect queue started.");
 }
-async function stopQueue(){if(HAS_EXT)await chrome.storage.local.remove(QKEY);queue=null;renderToday()}
+async function stopQueue(){if(HAS_EXT){if(chrome.runtime&&chrome.runtime.sendMessage)await chrome.runtime.sendMessage({type:"od.bgQueue.stop"}).catch(()=>{});await chrome.storage.local.remove(QKEY)}queue=null;renderToday()}
 function openPerson(id){personId=id;renderPerson();document.getElementById("personModal").classList.add("show")}
 function renderPerson(){
  const l=db.leads.find(x=>x.id===personId);if(!l){closeModal("personModal");return}
@@ -834,11 +867,19 @@ document.getElementById("todayBody").addEventListener("click",e=>{
  const k=e.target.closest("[data-logmail]");if(k){const l=db.leads.find(x=>x.id===k.dataset.logmail);if(l)logEmail(l);return}
  const m=e.target.closest("[data-message]");if(m){openComposer(m.dataset.message);return}
  if(e.target.id==="uploadOpen")return openUpload();if(e.target.id==="qStart")return startQueue();if(e.target.id==="qStop")return stopQueue();
+ if(e.target.id==="qBgPause")return chrome.runtime.sendMessage({type:"od.bgQueue.pause"}).catch(()=>{});
+ if(e.target.id==="qBgResume")return chrome.runtime.sendMessage({type:"od.bgQueue.resume"}).catch(()=>{});
+ if(e.target.id==="qBgNextNow")return chrome.runtime.sendMessage({type:"od.bgQueue.nextNow"}).catch(()=>{});
+ if(e.target.id==="qBgSkip")return chrome.runtime.sendMessage({type:"od.bgQueue.skip"}).catch(()=>{});
+ if(e.target.id==="qBgFocus")return chrome.runtime.sendMessage({type:"od.bgQueue.focus"}).catch(()=>{});
+ if(e.target.id==="qBgCopyLog"){const res=(queue&&queue.results)||[];const lines=res.map(r=>`${r.name||r.leadId||"?"} | ${r.outcome||""} | ${r.detail||""}`);const copyTxt=lines.join("\n")||((queue&&queue.lastStatus)||"No background attempts recorded yet.");window.__lastBgCopyLog=copyTxt;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(copyTxt).then(()=>toast("Copied background queue log")).catch(()=>toast("Copied to memory (select Recent attempts if blocked)"));}else{toast("Log ready ("+lines.length+" rows)");}return}
  if(e.target.closest("button,select,input"))return;
  const r=e.target.closest("[data-open-person]");if(r)openPerson(r.dataset.openPerson);
 });
-document.getElementById("todayBody").addEventListener("change",e=>{const t=e.target;if(t.dataset.tq){tq[t.dataset.tq]=t.value;renderToday()}if(t.id==="qWin"){db.settings.queueWindow=t.checked;saveDB()}if(t.id==="qSize"){db.settings.queueSize=Math.max(1,Math.min(500,+t.value||25));saveDB()}});
-if(HAS_EXT){chrome.storage.onChanged.addListener((c,a)=>{if(a==="local"&&c[QKEY]){queue=c[QKEY].newValue||null;renderToday()}});chrome.storage.local.get(QKEY).then(r=>{queue=r[QKEY]||null;renderToday()})}
+document.getElementById("todayBody").addEventListener("change",e=>{const t=e.target;if(t.id==="qWithNote"){db.settings.bgWithNote=t.checked;saveDB();if(HAS_EXT&&queue&&queue.backgroundConnect&&queue.connectMode!=="dry"){chrome.runtime.sendMessage({type:"od.bgQueue.setMode",connectMode:t.checked?"autonote":"autononote"}).catch(()=>{});}renderToday()}if(t.id==="qConnectMode"){db.settings.bgRunMode=t.value;saveDB();renderToday()}if(t.dataset.tq){tq[t.dataset.tq]=t.value;renderToday()}if(t.id==="qWin"){db.settings.queueWindow=t.checked;saveDB()}if(t.id==="qSize"){db.settings.queueSize=Math.max(1,Math.min(500,+t.value||25));saveDB()}});
+if(HAS_EXT&&chrome.runtime&&chrome.runtime.sendMessage){chrome.runtime.sendMessage({type:"od.ping"}).then(r=>{bgWorkerOk=!!(r&&r.bgConnect);if(!bgWorkerOk)renderToday();}).catch(()=>{bgWorkerOk=false;renderToday();});}
+setInterval(()=>{const el=document.querySelector("[data-bg-cd]");if(!el||!queue||!queue.backgroundConnect||!queue.active||queue.paused||!queue.nextRunAt)return;const rem=Math.max(0,Math.ceil((queue.nextRunAt-Date.now())/1000));el.textContent="("+rem+"s)";},1000);
+if(HAS_EXT){chrome.storage.onChanged.addListener((c,a)=>{if(a!=="local")return;if(c[QKEY]){queue=c[QKEY].newValue||null;renderToday()}if(c[PKEY]){const p=c[PKEY].newValue||{};panelPrefs={dailyCap:p.dailyCap??20,weeklyCap:p.weeklyCap??85};renderToday()}});chrome.storage.local.get([QKEY,PKEY]).then(r=>{queue=r[QKEY]||null;const p=r[PKEY]||{};panelPrefs={dailyCap:p.dailyCap??20,weeklyCap:p.weeklyCap??85};renderToday()})}
 
 // ================= Campaigns: every campaign is its own folder =================
 const CAMP_OK = !!window.showDirectoryPicker;
@@ -904,7 +945,7 @@ async function campOpen(id, opts = {}) {
     const switching = !opts.resume;
     if (CAMP.active && fileState === "on") { try { await syncNow(true); } catch (e) { /* the file is read again below */ } }
     fileState = "off"; clearTimeout(wTimer);
-    if (switching && HAS_EXT) { try { await chrome.storage.local.remove(QKEY); } catch (e) { /* ignore */ } } // a running queue belongs to the campaign you are leaving
+    if (switching && HAS_EXT) { try { if (chrome.runtime && chrome.runtime.sendMessage) await chrome.runtime.sendMessage({ type: "od.bgQueue.stop" }).catch(() => {}); await chrome.storage.local.remove(QKEY); } catch (e) { /* ignore */ } } // a running queue belongs to the campaign you are leaving
     const dir = c.dir, raw = await readJSON(dir, "data.json");
     const shared = c.sharedTemplates !== false ? await readJSON(await subdir(CAMP.root, "_shared"), "templates.json") : null;
     CAMP.active = { id: c.id, name: c.name, dir, sharedTemplates: c.sharedTemplates !== false };
