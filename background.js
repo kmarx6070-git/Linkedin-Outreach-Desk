@@ -1,5 +1,21 @@
 importScripts("humanpointer.js");
-const open = () => chrome.tabs.create({ url: chrome.runtime.getURL("app.html") });
+const open = async () => {
+  const url = chrome.runtime.getURL("app.html");
+  try {
+    if (chrome.tabs && chrome.tabs.query) {
+      const existing = await chrome.tabs.query({ url: url + "*" });
+      const hit = existing && existing.find(t => t && t.id != null);
+      if (hit) {
+        await chrome.tabs.update(hit.id, { active: true });
+        if (chrome.windows && chrome.windows.update && hit.windowId != null) {
+          await chrome.windows.update(hit.windowId, { focused: true }).catch(() => {});
+        }
+        return;
+      }
+    }
+  } catch (_) {}
+  chrome.tabs.create({ url });
+};
 chrome.action.onClicked.addListener(open);
 chrome.runtime.onInstalled.addListener(d => { if (d.reason === "install") open(); });
 
@@ -97,7 +113,7 @@ async function bgTrustedClick(tabId, msg) {
 }
 
 // ---------- background Connect queue coordinator ----------
-const DB_KEY = "outreachDesk.v2", QKEY = "outreachDesk.queue", PKEY = "outreachDesk.panel", BG_ALARM = "od_bg_connect_tick";
+const DB_KEY = "outreachDesk.v2", DB_CAMP_KEY = "outreachDesk.dbCamp", ACTKEY = "outreachDesk.active", QKEY = "outreachDesk.queue", PKEY = "outreachDesk.panel", BG_ALARM = "od_bg_connect_tick";
 let bgTimer = null, bgTickInFlight = false, bgDispatchedSig = "", bgSendInFlight = false;
 
 function clearBgTimers() {
@@ -177,15 +193,24 @@ async function notifyBg(title, message) {
 }
 
 async function loadBgState() {
-  const r = await chrome.storage.local.get([DB_KEY, QKEY, PKEY]);
+  const r = await chrome.storage.local.get([DB_KEY, DB_CAMP_KEY, ACTKEY, QKEY, PKEY]);
   let db = null;
   try { db = r[DB_KEY] ? (typeof r[DB_KEY] === "string" ? JSON.parse(r[DB_KEY]) : r[DB_KEY]) : null; } catch (_) {}
   const defPrefs = { delayMin: 30, delayMax: 90, breakEvery: 6, breakMin: 180, breakMax: 420, dailyCap: 20, weeklyCap: 85 };
   return {
     db: db || { leads: [], activities: [], templates: [], settings: {} },
+    dbCamp: r[DB_CAMP_KEY] || "",
+    activeCamp: r[ACTKEY] || null,
     queue: r[QKEY] || null,
     prefs: Object.assign(defPrefs, r[PKEY] || {})
   };
+}
+
+function bgWrongCampaign(q, dbCamp, activeCamp) {
+  if (!q || !q.campaignId) return false;
+  if (activeCamp && activeCamp.id && activeCamp.id !== q.campaignId) return true;
+  if (dbCamp && dbCamp !== q.campaignId) return true;
+  return false;
 }
 
 function findNextConnectLead(db, q, startIdx) {
@@ -199,8 +224,14 @@ function findNextConnectLead(db, q, startIdx) {
 }
 
 async function dispatchBgConnect(tabId, sig) {
-  const { db, queue } = await loadBgState();
+  const { db, dbCamp, activeCamp, queue } = await loadBgState();
   if (!queue || !queue.active || !queue.backgroundConnect || queue.paused) return;
+  if (bgWrongCampaign(queue, dbCamp, activeCamp)) {
+    clearBgTimers();
+    if (queue.bgTabId != null) await release(queue.bgTabId);
+    await chrome.storage.local.remove(QKEY);
+    return;
+  }
   if (queue.bgTabId !== tabId) return;
 
   const hit = findNextConnectLead(db, queue, queue.i || 0);
@@ -304,8 +335,14 @@ async function runBgConnectTick() {
   if (bgTickInFlight) return;
   bgTickInFlight = true;
   try {
-    const { db, queue, prefs } = await loadBgState();
+    const { db, dbCamp, activeCamp, queue, prefs } = await loadBgState();
     if (!queue || !queue.active || !queue.backgroundConnect || queue.paused) return;
+    if (bgWrongCampaign(queue, dbCamp, activeCamp)) {
+      clearBgTimers();
+      if (queue.bgTabId != null) await release(queue.bgTabId);
+      await chrome.storage.local.remove(QKEY);
+      return;
+    }
 
     const hit = findNextConnectLead(db, queue, queue.i || 0);
     if (!hit) {

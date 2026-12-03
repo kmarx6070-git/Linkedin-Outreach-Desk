@@ -10,10 +10,10 @@ const BY_ID = {connect:"Connection request sent",intro:"Initial message sent",fo
 const BY_NAME = {"Connection request":"Connection request sent","First message":"Initial message sent","Follow-up 1":"Follow-up 1 sent","Follow-up 2":"Follow-up 2 sent","MSP partnership":"Initial message sent","Meeting request":"Initial message sent"};
 const SUGGEST = {"New lead":"connect","Connected":"intro","Connection request sent":"intro","Initial message sent":"follow1","Follow-up 1 sent":"follow2","Replied":"meeting"};
 const CLASSMAP = {"Enterprise App & ERP":"app","Business Automation":"auto","Cloud Hyperscaler":"msp","Data AI & Analytics":"data","Cybersecurity & Networking":"sec","Infrastructure & Storage":"infra","Modern Workplace":"work"};
-const QKEY = "outreachDesk.queue", NOTE_MAX = 200, SEND_CONFIRM_MS = 10000, IDXKEY = "outreachDesk.index", ACTKEY = "outreachDesk.active";
+const QKEY = "outreachDesk.queue", NOTE_MAX = 200, SEND_CONFIRM_MS = 10000, IDXKEY = "outreachDesk.index", ACTKEY = "outreachDesk.active", DB_CAMP_KEY = "outreachDesk.dbCamp";
 const STEP = {"New lead":"cr","Connection request sent":"fm","Connected":"fm","Initial message sent":"m2","Follow-up 1 sent":"m3","Follow-up 2 sent":"m4","Follow-up 3 sent":"fin"};
 
-let panel = null, shadow = null, db = null, lead = null, rawSlug = "", slug = "", path = "", timer = null;
+let panel = null, shadow = null, db = null, dbCamp = "", lead = null, rawSlug = "", slug = "", path = "", timer = null;
 let prefs = { lastList: "", autoRead: false, min: false, queueMode: "ask", delayMin: 30, delayMax: 90, humanPointer: true, runHidden: false };
 let view = "idle";            // "idle" | "reading" | "new" | "lead"
 let prof = null, collected = null, form = null, showPaste = false, readToken = 0, shownSig = "", draftDirty = false;
@@ -71,8 +71,26 @@ const visible = (el, opts) => {
 const sleepRaw = ms => new Promise(r => setTimeout(r, ms));
 const sleep = async ms => { if (ms > 0 && document.visibilityState === "hidden") { const r = await ptrMsg({ type: "od.sleep", ms }); if (r && r.ok) return; } return sleepRaw(ms); };
 const alive = () => { try { return !!(chrome.runtime && chrome.runtime.id); } catch { return false; } };
-const load = async () => { try { const r = await chrome.storage.local.get(KEY); return r[KEY] ? JSON.parse(r[KEY]) : null; } catch { return null; } };
-const save = async () => { try { await chrome.storage.local.set({ [KEY]: JSON.stringify(db) }); return true; } catch { return false; } };
+const load = async () => {
+  try {
+    const r = await chrome.storage.local.get([KEY, DB_CAMP_KEY, ACTKEY]);
+    dbCamp = r[DB_CAMP_KEY] || (r[ACTKEY] && r[ACTKEY].id) || "";
+    return r[KEY] ? JSON.parse(r[KEY]) : null;
+  } catch { return null; }
+};
+const save = async expectedCamp => {
+  try {
+    const cur = await chrome.storage.local.get([DB_CAMP_KEY, ACTKEY]);
+    const actId = (cur[ACTKEY] && cur[ACTKEY].id) || "";
+    const liveCamp = cur[DB_CAMP_KEY] || actId || "";
+    const targetCamp = expectedCamp !== undefined ? expectedCamp : dbCamp;
+    if ((actId && targetCamp && actId !== targetCamp) || (liveCamp && targetCamp && liveCamp !== targetCamp)) return false;
+    const writeCamp = targetCamp || liveCamp || "";
+    await chrome.storage.local.set({ [KEY]: JSON.stringify(db), [DB_CAMP_KEY]: writeCamp });
+    dbCamp = writeCamp;
+    return true;
+  } catch { return false; }
+};
 const PREF_DEFAULTS = { lastList: "", autoRead: false, min: false, queueMode: "ask", delayMin: 30, delayMax: 90, humanPointer: true, runHidden: false };
 const loadPrefs = async () => { try { const r = await chrome.storage.local.get(PKEY); return { ...PREF_DEFAULTS, ...(r[PKEY] || {}) }; } catch { return { ...PREF_DEFAULTS }; } };
 const savePrefs = async () => { try { await chrome.storage.local.set({ [PKEY]: prefs }); } catch { /* ignore */ } };
@@ -615,6 +633,7 @@ async function logConnect(withNote, opts = {}) {
   if (!lead) return false;
   const id = lead.id, note = opts.note !== undefined ? String(opts.note).trim() : noteText();
   const fresh = await load(); if (!fresh) return false;
+  if (opts.expectedCamp !== undefined && dbCamp !== opts.expectedCamp) return false;
   db = fresh; lead = db.leads.find(l => l.id === id); if (!lead) return false;
   if (db.activities.some(a => a.leadId === id && isConnReq(a) && Date.now() - new Date(a.at) < 120000)) return true; // already logged a moment ago
   const now = new Date().toISOString(), f = addDaysLocal(3);
@@ -623,7 +642,7 @@ async function logConnect(withNote, opts = {}) {
   db.activities.unshift({ id: uid(), leadId: id, type: "Message sent", detail: withNote && note ? "Connection request · " + note.slice(0, 115) + (note.length > 115 ? "…" : "") : "Connection request (no note)", at: now, name: fullName(lead) });
   db.activities.unshift({ id: uid(), leadId: id, type: "Follow-up scheduled", detail: "Next follow-up set for " + f, at: now, name: fullName(lead) });
   shownSig = leadSig(lead);
-  return save();
+  return save(opts.expectedCamp);
 }
 
 // ---------- hidden windows: pause clearly, resume by itself ----------
@@ -1225,6 +1244,7 @@ async function bgExecuteConnectStep(msg) {
     prefs = await loadPrefs();
     const fresh = await load();
     if (!fresh) return { outcome: "halt", detail: "Could not read CRM database." };
+    const startCamp = dbCamp;
     db = fresh;
     lead = db.leads.find(l => l.id === msg.leadId) || null;
     if (!lead) return { outcome: "skip", detail: "Lead not found in CRM." };
@@ -1345,8 +1365,8 @@ async function bgExecuteConnectStep(msg) {
 
     if (dlgOrSent.instantSent) {
       if (mode === "dry") return { outcome: "dry_ok", detail: "Direct Connect available (no modal)." };
-      const ok = await logConnect(false, { note: "" });
-      if (!ok) return { outcome: "halt", detail: "Invite sent directly on LinkedIn, but failed writing to storage." };
+      const ok = await logConnect(false, { note: "", expectedCamp: startCamp });
+      if (!ok) return { outcome: "halt", detail: "Invite sent directly on LinkedIn, but campaign changed or failed writing to storage." };
       if (panel) draw();
       return { outcome: "sent", detail: "Sent blank invite directly (no note dialog)" };
     }
@@ -1409,8 +1429,8 @@ async function bgExecuteConnectStep(msg) {
     if (confirmed === "weekly") return { outcome: "halt", detail: "LinkedIn weekly invitation limit reached." };
     if (confirmed !== "sent") return { outcome: "halt", detail: "Clicked Send Invite in background, but could not confirm Invitation Sent." };
 
-    const ok = await logConnect(withNote, { note });
-    if (!ok) return { outcome: "halt", detail: "Invitation sent on LinkedIn, but failed writing to storage." };
+    const ok = await logConnect(withNote, { note, expectedCamp: startCamp });
+    if (!ok) return { outcome: "halt", detail: "Invitation sent on LinkedIn, but campaign changed or failed writing to storage." };
     if (panel) draw();
     return { outcome: "sent", detail: withNote ? `Sent with note (${note.length} chars)` : "Sent blank request (no note)" };
   } catch (err) {

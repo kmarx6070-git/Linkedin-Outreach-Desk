@@ -1,6 +1,6 @@
 (() => {
 "use strict";
-const KEY = "outreachDesk.v2";
+const KEY = "outreachDesk.v2", DB_CAMP_KEY = "outreachDesk.dbCamp";
 const STAGES = ["New lead","Connection request sent","Connected","Initial message sent","Follow-up 1 sent","Follow-up 2 sent","Follow-up 3 sent","Follow-up 4 sent","Replied","Qualified","Meeting booked","No reply","Nurture","Not interested","Disqualified"];
 const ACTIVE_BOARD = STAGES.slice(0,11);
 const STAGE_COLOR={"New lead":"#94a3b8","Connection request sent":"#38bdf8","Connected":"#3b82f6","Initial message sent":"#6366f1","Follow-up 1 sent":"#8b5cf6","Follow-up 2 sent":"#a855f7","Follow-up 3 sent":"#c026d3","Follow-up 4 sent":"#db2777","Replied":"#14b8a6","Qualified":"#10b981","Meeting booked":"#059669","No reply":"#94a3b8","Nurture":"#f59e0b","Not interested":"#f43f5e","Disqualified":"#64748b"};
@@ -75,7 +75,7 @@ function normalizeDB(d){
  return out;
 }
 function loadDB(){let d=null;try{const raw=localStorage.getItem(KEY);if(raw)d=JSON.parse(raw)}catch(e){}return normalizeDB(d)}
-function saveDB(){db.leads.forEach(l=>{l.market=ctry(l.region).dem||"";l.stage=fixStage(l.stage)});stamp();localStorage.setItem(KEY,JSON.stringify(db));schedSync();campIndexSoon();const si=document.getElementById("saveIndicator");if(si)si.textContent="Saved just now";renderAll();}
+function saveDB(){db.leads.forEach(l=>{l.market=ctry(l.region).dem||"";l.stage=fixStage(l.stage)});stamp();if(CAMP.active)localStorage.setItem(DB_CAMP_KEY,CAMP.active.id);localStorage.setItem(KEY,JSON.stringify(db));schedSync();campIndexSoon();const si=document.getElementById("saveIndicator");if(si)si.textContent="Saved just now";renderAll();}
 function uid(){return "p_"+Date.now().toString(36)+"_"+Math.random().toString(36).slice(2,7)}
 function today(){const d=new Date();return new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,10)}
 function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
@@ -425,7 +425,7 @@ function applyUpload(){
  const inc=pendingUpload;if(!inc)return;
  const mode=(document.querySelector('input[name="upmode"]:checked')||{}).value||"merge",fresh=!db.leads.length&&!db.companies.length&&!db.activities.length;
  if(!fresh)downloadBlob(new Blob([JSON.stringify(db,null,1)],{type:"application/json"}),"outreach-desk-before-upload-"+today()+".json");
- if(mode==="replace"){localStorage.removeItem("outreachDesk.base");applyDB(JSON.parse(JSON.stringify(inc)));saveDB();toast("Uploaded "+db.leads.length+" people")}
+ if(mode==="replace"){localStorage.removeItem(baseKey());applyDB(JSON.parse(JSON.stringify(inc)),CAMP.active?CAMP.active.id:undefined);saveDB();toast("Uploaded "+db.leads.length+" people")}
  else{const s=mergeIncoming(inc);saveDB();toast("Added "+s.added+" new people, "+s.dup+" were already here")}
  pendingUpload=null;closeModal("uploadModal");navigate("today");
 }
@@ -595,42 +595,74 @@ function mergeDB(local,remote,base){
  m.activities=[...(local.activities||[]),...(remote.activities||[])].filter(a=>{const k=a.id||(a.at+"|"+a.type+"|"+a.detail);if(seen.has(k)||(a.leadId&&!ids.has(a.leadId)))return false;seen.add(k);return true}).sort((a,b)=>String(b.at).localeCompare(String(a.at)));
  return m;
 }
-let fh=null,fileState="off",lastMod=0,dirty=false,writing=false,wTimer=null,fileInfo="",sig=new Map();
+const TAB_ID = "t_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 7);
+const campBC = (() => { try { return typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("outreachDesk.camp") : null; } catch (e) { return null; } })();
+let fh=null,fhCampId="",fileState="off",lastMod=0,dirty=false,writing=false,syncPromise=null,campEpoch=0,campNextTarget=null,campFollowingId="",wTimer=null,fileInfo="",sig=new Map();
 const FS_OK=!!window.showOpenFilePicker,FTYPES=[{description:"Outreach Desk data",accept:{"application/json":[".json"]}}];
 const SV=n=>"<svg class='i'><use href='#i-"+n+"'/></svg>";
 function chip(n){const c=ctry(n),code=c.tz?c.flag:"··";let h=0;for(const ch of code)h=(h*37+ch.charCodeAt(0))%360;return `<span class="cc" style="--h:${h}">${esc(code)}</span>`}
 const idb=()=>new Promise((res,rej)=>{const r=indexedDB.open("outreachDesk.fs",1);r.onupgradeneeded=()=>r.result.createObjectStore("kv");r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)});
 const kvGet=async k=>{try{const d=await idb();return await new Promise(res=>{const q=d.transaction("kv").objectStore("kv").get(k);q.onsuccess=()=>res(q.result);q.onerror=()=>res(null)})}catch(e){return null}};
 const kvSet=async(k,v)=>{try{const d=await idb();await new Promise(res=>{const t=d.transaction("kv","readwrite");t.objectStore("kv").put(v,k);t.oncomplete=()=>res();t.onerror=()=>res()})}catch(e){}};
-const getBase=()=>{try{return JSON.parse(localStorage.getItem("outreachDesk.base"))||{}}catch(e){return {}}};
-const saveBase=()=>localStorage.setItem("outreachDesk.base",JSON.stringify(snap(db)));
+const baseKey=(id=CAMP.active?CAMP.active.id:"")=>id?"outreachDesk.base."+id:"outreachDesk.base";
+const getBase=(id=CAMP.active?CAMP.active.id:"")=>{try{return JSON.parse(localStorage.getItem(baseKey(id)))||{}}catch(e){return {}}};
+const saveBase=(id=CAMP.active?CAMP.active.id:"")=>localStorage.setItem(baseKey(id),JSON.stringify(snap(db)));
 function stamp(){const now=new Date().toISOString();["leads","companies"].forEach(c=>db[c].forEach(r=>{const j=st({...r,updatedAt:0}),k=c+r.id;if(sig.has(k)&&sig.get(k)!==j)r.updatedAt=now;sig.set(k,j)}))}
-function applyDB(d){db=normalizeDB(d);sig=new Map();stamp();localStorage.setItem(KEY,JSON.stringify(db));renderAll()}
-async function fRead(){const f=await fh.getFile();lastMod=f.lastModified;const t=await f.text();return t.trim()?JSON.parse(t):null}
-async function fWrite(){if(CAMP.active)await campBackupDaily();const w=await fh.createWritable();await w.write(JSON.stringify({...db,_meta:{app:"outreach-desk",savedAt:new Date().toISOString()}},null,1));await w.close();lastMod=(await fh.getFile()).lastModified;if(CAMP.active)campAfterWrite()}
+function applyDB(d,campId){db=normalizeDB(d);sig=new Map();stamp();if(campId!==undefined)localStorage.setItem(DB_CAMP_KEY,campId);localStorage.setItem(KEY,JSON.stringify(db));renderAll()}
+async function fRead(targetFh=fh){const f=await targetFh.getFile();const t=await f.text();return{data:t.trim()?JSON.parse(t):null,lastModified:f.lastModified}}
+async function fWrite(targetFh=fh,expectedCampId=(CAMP.active?CAMP.active.id:""),expectedEpoch=campEpoch){
+ if(!targetFh||expectedEpoch!==campEpoch||(CAMP.active?CAMP.active.id:"")!==expectedCampId||fhCampId!==expectedCampId)return false;
+ const payloadText=JSON.stringify({...db,_meta:{app:"outreach-desk",savedAt:new Date().toISOString(),...(expectedCampId?{campaignId:expectedCampId}:{})}},null,1);
+ const tplsSnapshot=JSON.parse(JSON.stringify(db.templates||[]));
+ if(CAMP.active)await campBackupDaily(targetFh,expectedCampId,expectedEpoch);
+ if(expectedEpoch!==campEpoch||targetFh!==fh||(CAMP.active?CAMP.active.id:"")!==expectedCampId||fhCampId!==expectedCampId)return false;
+ const w=await targetFh.createWritable();
+ await w.write(payloadText);
+ if(expectedEpoch!==campEpoch||targetFh!==fh||fhCampId!==expectedCampId){try{await w.abort()}catch(e){}return false}
+ await w.close();
+ if(expectedEpoch===campEpoch&&targetFh===fh){lastMod=(await targetFh.getFile()).lastModified;if(CAMP.active&&expectedCampId)campAfterWrite(expectedCampId,expectedEpoch,tplsSnapshot)}
+ return true;
+}
 function schedSync(){if(fileState!=="on")return;dirty=true;clearTimeout(wTimer);wTimer=setTimeout(()=>syncNow(),500)}
 async function syncNow(force){
- if(!fh||fileState!=="on"||writing)return;writing=true;
- try{
-  const f=await fh.getFile();
-  if(force||f.lastModified!==lastMod){
-   const raw=await fRead(),remote=raw&&Array.isArray(raw.leads)?normalizeDB(raw):null;
-   if(remote){const merged=mergeDB(db,remote,getBase()),same=canon(merged)===canon(remote);applyDB(merged);if(!same||dirty)await fWrite()}else await fWrite();
-  }else if(dirty)await fWrite();
-  dirty=false;saveBase();fileInfo="saved "+new Date().toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});
-  const si=document.getElementById("saveIndicator");if(si)si.textContent="Synced to "+fh.name;
- }catch(e){if(e&&(e.name==="NotAllowedError"||e.name==="SecurityError"))fileState="perm";else fileInfo="retrying…"}
- writing=false;renderBackup();
+ if(syncPromise){if(!force)return;const ep=campEpoch;try{await syncPromise}catch(e){}if(ep!==campEpoch)return}
+ if(!fh||fileState!=="on")return;
+ const myEpoch=campEpoch,myFh=fh,myCampId=CAMP.active?CAMP.active.id:"";
+ if(myCampId!==fhCampId)return;
+ const stillMine=()=>myEpoch===campEpoch&&myFh===fh&&fileState==="on"&&(CAMP.active?CAMP.active.id:"")===myCampId&&fhCampId===myCampId;
+ writing=true;
+ const run=(async()=>{
+  try{
+   const f=await myFh.getFile();
+   if(!stillMine())return;
+   if(force||f.lastModified!==lastMod){
+    const res=await fRead(myFh);
+    if(!stillMine())return;
+    const raw=res.data,remote=raw&&Array.isArray(raw.leads)?normalizeDB(raw):null;
+    if(remote){const merged=mergeDB(db,remote,getBase(myCampId)),same=canon(merged)===canon(remote);if(!stillMine())return;applyDB(merged,myCampId||undefined);lastMod=res.lastModified;if(!same||dirty)await fWrite(myFh,myCampId,myEpoch)}
+    else{lastMod=res.lastModified;await fWrite(myFh,myCampId,myEpoch)}
+   }else if(dirty){
+    await fWrite(myFh,myCampId,myEpoch);
+   }
+   if(!stillMine())return;
+   dirty=false;saveBase(myCampId);fileInfo="saved "+new Date().toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});
+   const si=document.getElementById("saveIndicator");if(si)si.textContent="Synced to "+myFh.name;
+  }catch(e){if(!stillMine())return;if(e&&(e.name==="NotAllowedError"||e.name==="SecurityError"))fileState="perm";else fileInfo="retrying…"}
+  finally{writing=false;if(syncPromise===run)syncPromise=null;renderBackup()}
+ })();
+ syncPromise=run;
+ return run;
 }
 async function connectFile(create){
  try{
-  fh=create?await showSaveFilePicker({suggestedName:"outreach-desk-data.json",types:FTYPES}):(await showOpenFilePicker({types:FTYPES}))[0];
-  await kvSet("fh",fh);fileState="on";lastMod=0;localStorage.removeItem("outreachDesk.base");await syncNow(true);toast("Data file connected");
+  const h=create?await showSaveFilePicker({suggestedName:"outreach-desk-data.json",types:FTYPES}):(await showOpenFilePicker({types:FTYPES}))[0];
+  campEpoch++;fh=h;fhCampId="";fileState="on";lastMod=0;dirty=false;await kvSet("fh",h);localStorage.removeItem(baseKey(""));await syncNow(true);toast("Data file connected");
  }catch(e){if(!e||e.name!=="AbortError")toast("Couldn't open that file")}
  renderBackup();
 }
 async function resumeFile(){
- if(!FS_OK)return;fh=await kvGet("fh");if(!fh){renderBackup();return}
+ if(!FS_OK)return;const h=await kvGet("fh");if(!h){renderBackup();return}
+ fh=h;fhCampId="";campEpoch++;
  let p="prompt";try{p=await fh.queryPermission({mode:"readwrite"})}catch(e){}
  if(p==="granted"){fileState="on";await syncNow(true)}else{fileState="perm";renderBackup()}
 }
@@ -645,7 +677,35 @@ function renderBackup(){
  el.innerHTML=h;
 }
 document.getElementById("backupNote").addEventListener("click",e=>{const b=e.target.closest("[data-act]");if(!b)return;const a=b.dataset.act;if(a==="create")connectFile(true);if(a==="open")connectFile(false);if(a==="reconnect")reconnectFile();if(a==="export")exportJSON()});
-window.addEventListener("outreach-external",()=>{db=loadDB();sig=new Map();stamp();renderAll();schedSync();campIndexSoon()});
+async function detachStaleCampaign(newCampId){
+ if(newCampId&&campFollowingId===newCampId)return;
+ campEpoch++;fileState="off";clearTimeout(wTimer);dirty=false;fh=null;fhCampId="";lastMod=0;CAMP.active=null;
+ if(newCampId&&CAMP.root&&CAMP.perm==="on"){
+  campFollowingId=newCampId;
+  try{
+   await campScan().catch(()=>{});
+   if(CAMP.list.some(x=>x.id===newCampId&&!x.archived)){await campOpen(newCampId,{follow:true,stay:true});return}
+  }finally{campFollowingId=""}
+ }
+ db=loadDB();sig=new Map();stamp();renderCampUi();renderBackup();renderAll();
+}
+if(campBC){
+ campBC.addEventListener("message",e=>{
+  const d=e&&e.data;if(!d||d.tabId===TAB_ID)return;
+  if(d.type==="campWillSwitch"&&CAMP.active&&d.fromId===CAMP.active.id&&d.toId!==CAMP.active.id){
+   campEpoch++;fileState="off";clearTimeout(wTimer);dirty=false;fh=null;fhCampId="";lastMod=0;CAMP.active=null;renderCampUi();renderBackup();
+  }else if(d.type==="campSwitched"&&d.campId&&(!CAMP.active||CAMP.active.id!==d.campId)){
+   detachStaleCampaign(d.campId);
+  }
+ });
+}
+window.addEventListener("outreach-external",e=>{
+ const extCamp=(e&&e.detail&&e.detail.campId!==undefined)?String(e.detail.campId||""):(localStorage.getItem(DB_CAMP_KEY)||"");
+ const myCamp=CAMP.active?CAMP.active.id:"";
+ if(CAMP.root&&myCamp&&extCamp&&extCamp!==myCamp){detachStaleCampaign(extCamp);return}
+ if(CAMP.root&&!CAMP.active&&extCamp){db=loadDB();sig=new Map();stamp();renderAll();return}
+ db=loadDB();sig=new Map();stamp();renderAll();schedSync();campIndexSoon();
+});
 window.addEventListener("focus",()=>syncNow());
 setInterval(()=>{if(document.visibilityState==="visible")syncNow()},3000);
 function renderClasses(){
@@ -806,7 +866,7 @@ async function startQueue(){
  const runMode=db.settings.bgRunMode||"auto",withNote=!!db.settings.bgWithNote;
  if(runMode==="fg"){
   if(HAS_EXT&&queue&&queue.backgroundConnect&&chrome.runtime&&chrome.runtime.sendMessage)await chrome.runtime.sendMessage({type:"od.bgQueue.stop"}).catch(()=>{});
-  await chrome.storage.local.set({[QKEY]:{active:true,ids,i:0,size,sent:0,skipped:[],startedAt:Date.now()}});
+  await chrome.storage.local.set({[QKEY]:{active:true,ids,i:0,size,sent:0,skipped:[],startedAt:Date.now(),campaignId:CAMP.active?CAMP.active.id:""}});
   const url=cleanLinkedIn(db.leads.find(l=>l.id===ids[0]).linkedin);
   if(db.settings.queueWindow!==false&&chrome.windows&&chrome.windows.create){
    const w=Math.min(1000,Math.round(screen.availWidth*0.55)),hh=Math.min(screen.availHeight,1000),left=(screen.availLeft||0)+screen.availWidth-w;
@@ -820,7 +880,7 @@ async function startQueue(){
  if(queue&&queue.active&&!confirm("A queue is already active. Replace it with the new background queue?"))return;
  const connectMode=runMode==="dry"?"dry":(withNote?"autonote":"autononote");
  if(runMode==="auto"&&!confirm(`Start Background Auto-Connect for ${ids.length} people (${withNote?"with personalized template note":"blank · no note"})?\n\nOutreach Desk will open one inactive LinkedIn tab in the background, respect daily/weekly caps and random waits, and send requests automatically.`))return;
- const qObj={id:"bg_"+Date.now().toString(36),active:true,backgroundConnect:true,connectMode,ids,size,i:0,sent:0,skipped:[],results:[],delays:[],tickSeq:0,startedAt:Date.now(),phase:"starting",lastStatus:"Starting background queue..."};
+ const qObj={id:"bg_"+Date.now().toString(36),active:true,backgroundConnect:true,connectMode,ids,size,i:0,sent:0,skipped:[],results:[],delays:[],tickSeq:0,startedAt:Date.now(),phase:"starting",lastStatus:"Starting background queue...",campaignId:CAMP.active?CAMP.active.id:""};
  queue=qObj;
  await chrome.runtime.sendMessage({type:"od.bgQueue.start",queue:qObj}).catch(()=>{});
  renderToday();
@@ -889,6 +949,16 @@ const liSlug = u => { const m = String(u || "").match(/linkedin\.com\/in\/([^/?#
 const campSlugOf = n => String(n || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "campaign";
 const uniqueCampId = name => { const base = campSlugOf(name), used = new Set(CAMP.list.map(c => c.id)); let id = base, n = 2; while (used.has(id)) id = base + "-" + n++; return id; };
 const readJSON = async (dir, name) => { try { const f = await (await dir.getFileHandle(name)).getFile(), t = await f.text(); return t.trim() ? JSON.parse(t) : null; } catch (e) { return null; } };
+const readJSONStrict = async (dir, name) => {
+  let h;
+  try { h = await dir.getFileHandle(name); }
+  catch (e) { if (e && e.name === "NotFoundError") return { exists: false, corrupt: false, data: null }; return { exists: false, corrupt: true, error: e, data: null }; }
+  try {
+    const f = await h.getFile(), t = await f.text();
+    if (!t.trim()) return { exists: true, corrupt: false, data: null };
+    return { exists: true, corrupt: false, data: JSON.parse(t) };
+  } catch (e) { return { exists: true, corrupt: true, error: e, data: null }; }
+};
 const writeText = async (dir, name, text) => { const h = await dir.getFileHandle(name, { create: true }), w = await h.createWritable(); await w.write(text); await w.close(); return h; };
 const writeJSON = (dir, name, obj) => writeText(dir, name, JSON.stringify(obj, null, 1));
 const subdir = (dir, name) => dir.getDirectoryHandle(name, { create: true });
@@ -938,48 +1008,123 @@ async function campChooseRoot() {
 
 // ---- open (switch to) a campaign: the screen gets exactly that campaign's data, never a mix
 async function campOpen(id, opts = {}) {
-  if (CAMP.busy) return; CAMP.busy = true;
+  if (CAMP.busy) { campNextTarget = { id, opts }; return; }
+  CAMP.busy = true;
   try {
-    if (!(await campPerm(true))) { toast("Reconnect to your campaigns folder first"); return; }
-    const c = CAMP.list.find(x => x.id === id); if (!c) return;
-    const switching = !opts.resume;
-    if (CAMP.active && fileState === "on") { try { await syncNow(true); } catch (e) { /* the file is read again below */ } }
-    fileState = "off"; clearTimeout(wTimer);
-    if (switching && HAS_EXT) { try { if (chrome.runtime && chrome.runtime.sendMessage) await chrome.runtime.sendMessage({ type: "od.bgQueue.stop" }).catch(() => {}); await chrome.storage.local.remove(QKEY); } catch (e) { /* ignore */ } } // a running queue belongs to the campaign you are leaving
-    const dir = c.dir, raw = await readJSON(dir, "data.json");
-    const shared = c.sharedTemplates !== false ? await readJSON(await subdir(CAMP.root, "_shared"), "templates.json") : null;
-    CAMP.active = { id: c.id, name: c.name, dir, sharedTemplates: c.sharedTemplates !== false };
-    fh = await dir.getFileHandle("data.json", { create: true }); lastMod = 0;
-    if (switching) {
-      const incoming = raw && Array.isArray(raw.leads) ? raw : { leads: [], companies: [], activities: [], templates: [], settings: { ...(db.settings || {}) } };
-      if (Array.isArray(shared) && shared.length) incoming.templates = shared;
-      applyDB(incoming); localStorage.removeItem("outreachDesk.base"); saveBase(); // replace, do not merge
+    if (!(await campPerm(true))) { toast("Reconnect to your campaigns folder first"); renderCampUi(); return; }
+    const c = CAMP.list.find(x => x.id === id); if (!c) { renderCampUi(); return; }
+    const fromRemoteTab = !!opts.follow;
+    const prevCampId = CAMP.active ? CAMP.active.id : "";
+    const dbCampNow = localStorage.getItem(DB_CAMP_KEY) || "";
+    const canResume = !!opts.resume && !opts.force && !fromRemoteTab && dbCampNow === c.id;
+    const switching = !canResume;
+
+    if (!fromRemoteTab && CAMP.active && CAMP.active.id !== c.id) {
+      if (syncPromise) { try { await syncPromise; } catch (e) { /* flushed before leaving */ } }
+      if (fileState === "on" && dirty) { try { await syncNow(true); } catch (e) { /* best-effort flush of previous campaign */ } }
+    } else if (syncPromise) {
+      try { await syncPromise; } catch (e) { /* ignore */ }
     }
-    fileState = "on"; CAMP.tplJson = st(db.templates); CAMP.backupDay = "";
-    await campBackupDaily();
-    await syncNow(true);
+
+    const dir = c.dir;
+    const readRes = await readJSONStrict(dir, "data.json");
+    if (readRes.corrupt) {
+      toast("Couldn't read “" + c.name + "” (file busy or invalid JSON) — kept your current campaign untouched.");
+      console.error("readJSONStrict failed for campaign", c.id, readRes.error);
+      renderCampUi();
+      return;
+    }
+    const raw = readRes.data;
+    const shared = c.sharedTemplates !== false ? await readJSON(await subdir(CAMP.root, "_shared"), "templates.json") : null;
+    const targetFh = await dir.getFileHandle("data.json", { create: true });
+
+    campEpoch++;
+    const myEpoch = campEpoch;
+    fileState = "off";
+    dirty = false;
+    clearTimeout(wTimer);
+    clearTimeout(idxTimer);
+
+    if (switching && !fromRemoteTab) {
+      queue = null;
+      if (campBC && prevCampId && prevCampId !== c.id) {
+        try { campBC.postMessage({ type: "campWillSwitch", fromId: prevCampId, toId: c.id, tabId: TAB_ID }); } catch (e) { /* ignore */ }
+      }
+      if (HAS_EXT) {
+        try { if (chrome.runtime && chrome.runtime.sendMessage) await chrome.runtime.sendMessage({ type: "od.bgQueue.stop" }).catch(() => {}); await chrome.storage.local.remove(QKEY); } catch (e) { /* ignore */ } // a running queue belongs to the campaign you are leaving
+      }
+    }
+
+    CAMP.active = { id: c.id, name: c.name, dir, sharedTemplates: c.sharedTemplates !== false };
+    fh = targetFh;
+    fhCampId = c.id;
+    lastMod = 0;
+
+    if (switching || fromRemoteTab) {
+      const preNormCanon = raw && Array.isArray(raw.leads) ? canon(raw) : "";
+      const incoming = raw && Array.isArray(raw.leads)
+        ? JSON.parse(JSON.stringify(raw))
+        : { leads: [], companies: [], activities: [], templates: [], settings: { ...(db.settings || {}) } };
+      if (Array.isArray(shared) && shared.length) incoming.templates = JSON.parse(JSON.stringify(shared));
+      localStorage.setItem("outreachDesk.activeCampaign", c.id);
+      applyDB(incoming, c.id); // replace, do not merge across campaigns
+      saveBase(c.id);
+      fileState = "on"; CAMP.tplJson = st(db.templates); CAMP.backupDay = "";
+      const fDisk = await fh.getFile();
+      lastMod = fDisk.lastModified;
+      await campBackupDaily(fh, c.id, myEpoch);
+      if (!fromRemoteTab) {
+        if (!preNormCanon || canon(db) !== preNormCanon) {
+          await fWrite(fh, c.id, myEpoch);
+        } else {
+          fileInfo = "loaded " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+          const si = document.getElementById("saveIndicator"); if (si) si.textContent = "Synced to " + fh.name;
+        }
+      }
+    } else {
+      fileState = "on"; CAMP.tplJson = st(db.templates); CAMP.backupDay = "";
+      await campBackupDaily(fh, c.id, myEpoch);
+      await syncNow(true);
+    }
+
     c.lastOpened = new Date().toISOString(); await writeJSON(dir, "campaign.json", metaOf(c));
     localStorage.setItem("outreachDesk.activeCampaign", c.id);
-    await campPublish(); renderCampUi(); renderBackup();
+    await campPublish();
+    if (!fromRemoteTab && campBC) {
+      try { campBC.postMessage({ type: "campSwitched", campId: c.id, tabId: TAB_ID }); } catch (e) { /* ignore */ }
+    }
+    renderCampUi(); renderBackup();
     if (!opts.stay) navigate("today"); else renderAll();
-  } catch (e) { toast("Couldn't open that campaign"); console.error(e); } finally { CAMP.busy = false; }
+  } catch (e) {
+    toast("Couldn't open that campaign");
+    console.error(e);
+    renderCampUi();
+  } finally {
+    CAMP.busy = false;
+    const next = campNextTarget;
+    campNextTarget = null;
+    if (next && (!CAMP.active || CAMP.active.id !== next.id)) campOpen(next.id, next.opts);
+  }
 }
 
 // ---- daily backups (keep 7), shared templates, and the small index the LinkedIn panel uses
-async function campBackupDaily() {
-  const day = today(); if (CAMP.backupDay === day || !CAMP.active) return;
+async function campBackupDaily(targetFh = fh, expectedCampId = (CAMP.active ? CAMP.active.id : ""), expectedEpoch = campEpoch) {
+  const day = today(); if (CAMP.backupDay === day || !CAMP.active || CAMP.active.id !== expectedCampId || expectedEpoch !== campEpoch || !targetFh) return;
   CAMP.backupDay = day;
   try {
     const bdir = await subdir(CAMP.active.dir, "backups"), name = "data-" + day + ".json";
     let there = true; try { await bdir.getFileHandle(name); } catch (e) { there = false; }
-    if (!there) { const t = await (await fh.getFile()).text(); if (t.trim()) await writeText(bdir, name, t); } // the file as it was before today's first save
+    if (!there && expectedEpoch === campEpoch && CAMP.active && CAMP.active.id === expectedCampId) {
+      const t = await (await targetFh.getFile()).text();
+      if (t.trim() && expectedEpoch === campEpoch && CAMP.active && CAMP.active.id === expectedCampId) await writeText(bdir, name, t); // the file as it was before today's first save
+    }
     const names = []; for await (const [n, h] of bdir.entries()) if (h.kind === "file" && /^data-\d{4}-\d{2}-\d{2}\.json$/.test(n)) names.push(n);
     names.sort().reverse(); for (const n of names.slice(7)) await bdir.removeEntry(n);
   } catch (e) { /* a failed backup must never stop saving */ }
 }
-async function campAfterWrite() {
-  try { if (CAMP.active.sharedTemplates) { const j = st(db.templates); if (j !== CAMP.tplJson) { CAMP.tplJson = j; await writeJSON(await subdir(CAMP.root, "_shared"), "templates.json", db.templates); } } } catch (e) { /* ignore */ }
-  campIndexSoon();
+async function campAfterWrite(expectedCampId = (CAMP.active ? CAMP.active.id : ""), expectedEpoch = campEpoch, tplsSnapshot = db.templates) {
+  try { if (expectedEpoch === campEpoch && CAMP.active && CAMP.active.id === expectedCampId && CAMP.active.sharedTemplates) { const j = st(tplsSnapshot); if (j !== CAMP.tplJson) { CAMP.tplJson = j; await writeJSON(await subdir(CAMP.root, "_shared"), "templates.json", tplsSnapshot); } } } catch (e) { /* ignore */ }
+  if (expectedEpoch === campEpoch && CAMP.active && CAMP.active.id === expectedCampId) campIndexSoon();
 }
 const slugMap = d => { const m = {}; d.leads.forEach(l => { const s = liSlug(l.linkedin); if (s) m[s] = STAGES.indexOf(l.stage); }); return m; };
 let idxTimer;
@@ -1027,7 +1172,7 @@ function splitData(mode, oneName) {
 }
 async function campWrite(c, data) {
   const dir = await subdir(CAMP.root, c.id);
-  await writeJSON(dir, "campaign.json", metaOf(c)); await writeJSON(dir, "data.json", { ...data, _meta: { app: "outreach-desk", savedAt: new Date().toISOString() } }); await subdir(dir, "backups");
+  await writeJSON(dir, "campaign.json", metaOf(c)); await writeJSON(dir, "data.json", { ...data, _meta: { app: "outreach-desk", savedAt: new Date().toISOString(), campaignId: c.id } }); await subdir(dir, "backups");
 }
 async function campMigrate() {
   const m = CAMP.mig; if (!m) return;
@@ -1134,7 +1279,7 @@ document.addEventListener("click", e => {
   else if (a === "rename") campRename(id); else if (a === "archive") campArchive(id, true); else if (a === "restore") campArchive(id, false);
 });
 document.addEventListener("change", e => {
-  if (e.target.id === "campSelect") { const v = e.target.value; renderCampSwitch(); if (v === "__all") navigate("campaigns"); else if (v === "__new") openNewCampaign(false); else if (!CAMP.active || v !== CAMP.active.id) campOpen(v); }
+  if (e.target.id === "campSelect") { const v = e.target.value; if (v === "__all") { renderCampSwitch(); navigate("campaigns"); } else if (v === "__new") { renderCampSwitch(); openNewCampaign(false); } else if (!CAMP.active || v !== CAMP.active.id) { campOpen(v); } }
   if (e.target.name === "migmode" && CAMP.mig) { const n = document.getElementById("migName"); if (n) CAMP.mig.name = n.value; CAMP.mig.mode = e.target.value; paintMigration(); }
 });
 document.getElementById("backupNote").addEventListener("click", e => { const b = e.target.closest('[data-act="campReconnect"]'); if (b) campReconnect(); });
